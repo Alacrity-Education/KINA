@@ -1,11 +1,13 @@
 package ro.alacrity.kina.api;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.client.RestTestClient;
 import ro.alacrity.kina.TestcontainersConfiguration;
@@ -28,6 +30,7 @@ import ro.alacrity.kina.search.DistributorStatusService;
 import ro.alacrity.kina.search.PartLookupService;
 import ro.alacrity.kina.search.PartSearchService;
 import ro.alacrity.kina.search.QueryParser;
+import ro.alacrity.kina.security.DevAdminProvider;
 import ro.alacrity.kina.domain.ParsedQueryResponse;
 
 import java.math.BigDecimal;
@@ -68,6 +71,22 @@ class PartsApiTest {
 
     @MockitoBean
     DistributorStatusService statusService;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    DevAdminProvider devAdmin;
+
+    @BeforeEach
+    void emptyTheAuditLog() {
+        jdbc.sql("DELETE FROM query_audit").update();
+        jdbc.sql("DELETE FROM user_projects").update();
+    }
+
+    private List<Map<String, Object>> auditRows() {
+        return jdbc.sql("SELECT * FROM query_audit ORDER BY id").query().listOfRows();
+    }
 
     static Part part() {
         return new Part(Distributor.TME, "CL21B106KPQNNNE", "SAMSUNG", "CL21B106KPQNNNE", "MLCC 10uF 25V X7R 0805",
@@ -426,6 +445,109 @@ class PartsApiTest {
                 .returnResult(String.class).getResponseBody();
         assertThat(body).contains("\"title\":\"Internal server error\"", "\"status\":500")
                 .doesNotContain("passwd", "IllegalStateException", "trace", "at ro.");
+    }
+
+    @Test
+    void searchEchoesAndAuditsTheProject() {
+        when(searchService.search(any())).thenAnswer(inv -> response(((SearchRequest) inv.getArgument(0)).query()));
+
+        for (String project : List.of("  PSU-48V   rev B ", "psu-48v REV b")) {
+            client.get().uri("/api/v1/parts/search?q=4k7&project={p}", project)
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectBody().jsonPath("$.project").isEqualTo(project.strip().replaceAll("\\s+", " "));
+        }
+
+        assertThat(auditRows()).hasSize(2).first().satisfies(row -> assertThat(row)
+                .containsEntry("channel", "rest").containsEntry("operation", "search").containsEntry("outcome", "ok")
+                .containsEntry("query", "4k7").containsEntry("project", "PSU-48V rev B")
+                .containsEntry("project_key", "psu-48v rev b")
+                .containsEntry("user_id", devAdmin.principal().userId()));
+        Map<String, Object> register = jdbc.sql("SELECT * FROM user_projects").query().singleRow();
+        assertThat(register).containsEntry("user_id", devAdmin.principal().userId())
+                .containsEntry("project_key", "psu-48v rev b").containsEntry("requests", 2L);
+    }
+
+    @Test
+    void aSearchWithoutProjectIsAuditedWithoutOne() {
+        when(searchService.search(any())).thenAnswer(inv -> response(((SearchRequest) inv.getArgument(0)).query()));
+
+        client.get().uri("/api/v1/parts/search?q=4k7&project=")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody().jsonPath("$.project").doesNotExist();
+
+        assertThat(auditRows()).singleElement().satisfies(row -> assertThat(row).containsEntry("project", null));
+        assertThat(jdbc.sql("SELECT count(*) FROM user_projects").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void batchCarriesTheProjectAndWritesOneRowPerQuery() {
+        when(searchService.searchBatch(any())).thenAnswer(inv -> new BatchSearchResponse(
+                ((BatchSearchRequest) inv.getArgument(0)).queries().stream().map(q -> response(q.query())).toList()));
+
+        client.post().uri("/api/v1/parts/search/batch?project=Widget")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("{\"queries\":[{\"query\":\"10uF X7R 0805\"},{\"query\":\"4k7 0603\"}]}")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.project").isEqualTo("Widget")
+                .jsonPath("$.results[0].project").isEqualTo("Widget")
+                .jsonPath("$.results[1].project").isEqualTo("Widget");
+
+        List<Map<String, Object>> rows = auditRows();
+        assertThat(rows).extracting(r -> r.get("query")).containsExactly("10uF X7R 0805", "4k7 0603");
+        assertThat(rows).allSatisfy(row -> assertThat(row).containsEntry("operation", "batch")
+                .containsEntry("channel", "rest").containsEntry("project_key", "widget"));
+        assertThat(rows.get(0).get("batch_id")).isNotNull().isEqualTo(rows.get(1).get("batch_id"));
+    }
+
+    @Test
+    void everyLookupFormIsAuditedAndANotFoundOneToo() {
+        when(lookupService.lookup(Distributor.TME, "CL21B106KPQNNNE", false, 1, ResponseDetail.FULL))
+                .thenReturn(PartLookupResponse.found(Distributor.TME, "CL21B106KPQNNNE", CacheStatus.MISS,
+                        PartResponse.from(part())));
+        when(lookupService.lookup(Distributor.TME, "NOPE", false, 1, ResponseDetail.FULL))
+                .thenReturn(PartLookupResponse.notFound(Distributor.TME, "NOPE", CacheStatus.MISS, null));
+
+        client.get().uri("/api/v1/parts/tme/CL21B106KPQNNNE?project=Widget")
+                .exchange().expectStatus().isOk()
+                .expectBody().jsonPath("$.project").doesNotExist();
+        client.get().uri("/api/v1/parts/tme?part_number=CL21B106KPQNNNE&project=Widget")
+                .exchange().expectStatus().isOk();
+        client.get().uri("/api/v1/parts/lookup?distributor=TME&part_number=NOPE&project=Widget")
+                .exchange().expectStatus().isNotFound();
+
+        assertThat(auditRows()).hasSize(3).allSatisfy(row -> assertThat(row).containsEntry("operation", "lookup")
+                        .containsEntry("channel", "rest").containsEntry("distributor", "TME")
+                        .containsEntry("outcome", "ok").containsEntry("project", "Widget"))
+                .extracting(r -> r.get("query")).containsExactly("CL21B106KPQNNNE", "CL21B106KPQNNNE", "NOPE");
+    }
+
+    @Test
+    void anInvalidProjectIsRefusedAndRecorded() {
+        for (String invalid : List.of("x".repeat(101), "bad\u0007name")) {
+            client.get().uri("/api/v1/parts/search?q=4k7&project={p}", invalid)
+                    .exchange()
+                    .expectStatus().isBadRequest()
+                    .expectHeader().contentTypeCompatibleWith(PROBLEM)
+                    .expectBody().jsonPath("$.type").isEqualTo("urn:kina:problem:validation");
+        }
+        client.post().uri("/api/v1/parts/search/batch?project={p}", "x".repeat(101))
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("{\"queries\":[{\"query\":\"4k7\"}]}")
+                .exchange().expectStatus().isBadRequest();
+        client.get().uri("/api/v1/parts/tme/X1?project={p}", "x".repeat(101))
+                .exchange().expectStatus().isBadRequest();
+
+        assertThat(auditRows()).hasSize(4).allSatisfy(row -> assertThat(row).containsEntry("outcome", "rejected")
+                        .containsEntry("channel", "rest").containsEntry("project", null)
+                        .containsEntry("user_id", devAdmin.principal().userId()))
+                .extracting(r -> r.get("operation")).containsExactly("search", "search", "batch", "lookup");
+        verify(searchService, never()).search(any());
+        verify(searchService, never()).searchBatch(any());
+        verify(lookupService, never()).lookup(any(), any(), anyBoolean(), anyInt(), any());
     }
 
     @Test

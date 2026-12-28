@@ -16,6 +16,12 @@
             </div>
             <div class="options">
                 <fieldset>
+                    <legend>Project</legend>
+                    <input type="text" name="project" maxlength="100" aria-label="Project"
+                           placeholder="e.g. KiCad project name" th:value="${form.project}"
+                           th:required="${projectRequired}">
+                </fieldset>
+                <fieldset>
                     <legend>Distributors</legend>
                     <label th:each="d : ${distributorOptions}">
                         <input type="checkbox" name="distributors" th:value="${d.name}" th:checked="${d.checked}">
