@@ -1994,7 +1994,8 @@ monitoring network: compose publishes it on `${KINA_METRICS_BIND:-127.0.0.1}:${K
 `management.server.port` is unset or equal to `server.port`, KINA logs a WARN at startup, because the actuator would
 then be public on the main port. The metrics hold no secrets: no tokens, keys, e-mail addresses, queries or part
 numbers, only counts with the tags below. The one exception to anonymity is the user and project gauges (section 3.9):
-their tags carry user display names (or provider subjects), user ids and project names. That is deliberate, and one
+their tags carry user display names (or provider subjects; a name that is an e-mail address is shown as `user` and the
+first 8 characters of the user id), user ids and project names. That is deliberate, and one
 more reason to keep the port private. Those tags grow with the number of users and projects; every other tag set is
 bounded.
 
@@ -2507,8 +2508,10 @@ The write is synchronous, after the response is built. A failed write never fail
 class only and counts `kina_audit_write_failures_total`. No project name or query is logged by the audit code.
 
 **Reading it.** The Status tab (section 6) shows a "Projects" card (the register and the number of requests without a
-project) and a "Recent requests" card (the newest 50 audited requests). Every signed-in user sees them; there is no
-separate auditor role. Prometheus gets the user and project gauges (section 3.7). Operators read the tables with SQL
+project) and a "Recent requests" card (the newest 50 audited requests, filtered with `?project=` (case-insensitive)
+and `?user=` (the shown name)). Every signed-in user sees them; there is no separate auditor role. A user name that is
+an e-mail address is shown as `user` and the first 8 characters of the user id (`QueryAuditRepository.shownUser`, also
+used for the gauges); a failed read shows a short message instead of the card. Prometheus gets the user and project gauges (section 3.7). Operators read the tables with SQL
 ([OPERATIONS.md](OPERATIONS.md#audit-log)). `list_distributors` and `ping` are not audited.
 
 ## 4. MCP tools
