@@ -163,6 +163,10 @@ BatchSearchRequest(List<SearchRequest> queries /*1..20, each with its own maxRes
                    boolean bypassCache, ResponseDetail detail, boolean allowBelowSpec /*OR the query's own*/)
 ```
 
+The optional `project` name of a request (section 3.9) is not part of these records. It travels beside the request:
+the entry point (MCP tool, REST controller, web Search tab) records it and echoes it on the response. It never reaches
+the search: no cache key, parser, ranker, field index or phrase journal sees it.
+
 ### 3.2 Per-distributor fetch with cache
 
 Normalised query key: trim, collapse whitespace, lower-case, Unicode NFKC, `µ` -> `u`, `Ω` -> `ohm`.
@@ -1989,7 +1993,10 @@ and permits them without authentication, CSRF or session. The machine and web ch
 monitoring network: compose publishes it on `${KINA_METRICS_BIND:-127.0.0.1}:${KINA_METRICS_PORT:-9090}:9090`. When
 `management.server.port` is unset or equal to `server.port`, KINA logs a WARN at startup, because the actuator would
 then be public on the main port. The metrics hold no secrets: no tokens, keys, e-mail addresses, queries or part
-numbers, only counts with the bounded tags below.
+numbers, only counts with the tags below. The one exception to anonymity is the user and project gauges (section 3.9):
+their tags carry user display names (or provider subjects), user ids and project names. That is deliberate, and one
+more reason to keep the port private. Those tags grow with the number of users and projects; every other tag set is
+bounded.
 
 **Metrics.** Prefix `kina_`. The distributor tag is the enum name (`LCSC`, `TME`, `MOUSER`). The `type` tag of the
 search counters is the component type of the query: the parser family (`ParsedQuery.family()`, section 3.4) in lower
@@ -2051,6 +2058,13 @@ No other value is possible (connector and USB sub-types are not tags), so the ta
 | `kina_field_live_calls_total` | counter | `distributor`, `step` | distributor calls of the field-first flow by relaxation step (`0`: the request's phrase, `n`: the n-th relaxed step of the field query) |
 | `kina_field_journal_hits_total` | counter | `distributor` | steps whose phrase the journal had already asked within its freshness, so no call was made |
 | `kina_field_fallbacks_total` | counter | `distributor`, `reason` | searches that took the cached-search path: `mode` (not `on`), `bypass` (`bypass_cache`), `incomplete` (index not complete for the distributor), `generic` (the request states nothing but its family, section 3.2 "The stated-constraint rule"), `sql_error` (the field query or the journal could not be read; also an `augment` failure) |
+| `kina_audit_records_total` | counter | `channel` | rows written to the audit log `query_audit` (section 3.9): `mcp`, `rest`, `web` |
+| `kina_audit_write_failures_total` | counter | | audit log writes that failed (the request itself was answered) |
+| `kina_project_requests` | gauge | `user_id`, `user`, `project` | audited requests of a user for a project, from `user_projects` |
+| `kina_project_last_seen_seconds` | gauge | `user_id`, `user`, `project` | last audited request of that user for that project, as a Unix time |
+| `kina_project_users` | gauge | `project` | users who made audited requests for a project |
+| `kina_projects` | gauge | | distinct projects in `user_projects` |
+| `kina_audit_requests_without_project` | gauge | | `query_audit` rows without a project (rejected requests included) |
 
 The timers (`kina_search_duration_seconds`, `kina_distributor_duration_seconds`) and `kina_searches_total` (a batch
 mixes types) have no `type` tag. Counts recorded before 0.5 have no type: migration V9 moved them to `type="unknown"`
@@ -2064,6 +2078,11 @@ carry the `type` column of the rows (section 8; NULL counts as `unknown`), so ev
 `sum by (distributor) (kina_cache_parts)`. The `unknown` series of each distributor always exists; a type that is no
 longer in the table stays at 0. `kina_cache_parts_fresh`, `_stale` and `_stale_stock` keep the `distributor` tag
 only.
+
+**Users and projects.** `metrics.ProjectGauges` recomputes the five project gauges from `user_projects` and
+`query_audit` every `kina.metrics.save-interval` (30 s). They are not persisted: the tables are the source. The `user`
+tag is the user's display name, else the provider subject. `user_id` keeps two users with the same name apart.
+`project` is the project name in lower case. A failed read keeps the previous values and logs one WARN.
 
 **API quota.** `ApiQuotaTracker` counts the HTTP requests KINA sends to the Mouser and TME APIs, per distributor in
 two sliding windows (60 s and 24 h). Every request is one call: keyword and part-number searches, the TME
@@ -2433,6 +2452,65 @@ both dialects return the same rows, that no step holds a rating predicate, that 
 confirmed rows of the superset form, and that the first rows `PartIndexRepository.query` returns (stated-only first)
 are the superset form's. The free-text steps (36 of them, 289 expected parts) hold for the substring rule above.
 
+### 3.9 Audit log
+
+KINA records who searched for what, and for which project (package `audit`, migration V17, section 8).
+
+**The project name.** Every search and part lookup on every channel takes an optional `project`: the name of the
+project the parts are for. `domain.ProjectName` is the one place with the rule. The value is trimmed and inner
+whitespace is collapsed to one space. It has 1 to 100 characters after that. Control and format characters are
+refused. A blank value is the same as none. The stored `project` keeps the spelling. `project_key` is its lower case
+and is used for grouping. `project` never changes results, cache keys, parsing or ranking (section 3.1).
+
+| Channel | Where `project` is given |
+|---|---|
+| MCP | `search_parts`, `search_parts_batch` (one per call, for all queries) and `get_part` |
+| REST | the query parameter `project` on search, batch search (not in the body) and the three lookup forms |
+| Web | the "Project" field of the Search tab |
+
+Responses echo the normalised name as a top-level `project` in `SearchResponse`, `BatchSearchResponse` (and each of
+its results) and `PartLookupResponse`. The field is omitted when there is none. The REST lookup body is a
+`PartResponse` and has no `project`.
+
+**Configuration** (`kina.audit`, section 10):
+
+- `enabled` (`KINA_AUDIT_ENABLED`, default `true`). `false`: nothing is written.
+- `require-project` (`KINA_AUDIT_REQUIRE_PROJECT`, default `false`). `true`: a search or lookup without a `project` is
+  refused. MCP returns a tool error that starts with `project is required:`. REST returns 400
+  `urn:kina:problem:validation` with the same message. The web form shows the message and does not search. Production
+  runs with `true`.
+- `retention` (`KINA_AUDIT_RETENTION`, default `forever`). A duration such as `365d`. `audit.AuditMaintenance` deletes
+  older `query_audit` rows every 6 hours. `user_projects` is never purged. A malformed, zero or negative value fails
+  startup.
+
+**What is recorded.** `QueryAuditService` is the one place that writes. The entry points call it around the search.
+`query_audit` gets one row per request. A batch gets one row per query, and the rows share a `batch_id`. A row holds
+the time, `user_id`, `token_id`, the OAuth client of the token (`client_id`, looked up in `access_tokens`), `channel`
+(`mcp`, `rest`, `web`), `operation` (`search`, `batch`, `lookup`), `project`, `project_key`, the query or part number
+(a search query is cut at 1 000 characters), the request options, the duration, and the outcome:
+
+- `ok`: the request ran. A lookup that finds nothing is `ok`, with a `reason`.
+- `error`: the request failed. `error` holds a distributor error code or an exception class name, never a message.
+- `rejected`: the request was refused before it ran (for example an invalid or missing project, or a bad parameter).
+  Such a row has no project.
+
+`results` (JSONB) is keyed by distributor. A search stores `{returned, cache, live_calls, error}`. A lookup stores
+`{found, cache, error, reason, returned}`. A row never holds parts, prices, e-mail addresses, tokens or other secrets.
+`user_id` and `token_id` have no foreign key, so a row outlives a deleted user or token. Names are read from `users`
+by join.
+
+`user_projects` is the register of who worked on what: one row per user and `project_key`, with the last spelling,
+`first_seen_at`, `last_seen_at` and the number of requests. Rows of `query_audit` with a user and a project raise it,
+in the same transaction. A request without a project is audited but does not touch the register.
+
+The write is synchronous, after the response is built. A failed write never fails the request. It logs the exception
+class only and counts `kina_audit_write_failures_total`. No project name or query is logged by the audit code.
+
+**Reading it.** The Status tab (section 6) shows a "Projects" card (the register and the number of requests without a
+project) and a "Recent requests" card (the newest 50 audited requests). Every signed-in user sees them; there is no
+separate auditor role. Prometheus gets the user and project gauges (section 3.7). Operators read the tables with SQL
+([OPERATIONS.md](OPERATIONS.md#audit-log)). `list_distributors` and `ping` are not audited.
+
 ## 4. MCP tools
 
 Server name `kina`, version from the build. Tools (JSON Schema generated from the method
@@ -2440,9 +2518,9 @@ parameters; descriptions are read by the LLM, keep them precise):
 
 | Tool | Parameters | Returns |
 |---|---|---|
-| `search_parts` | `query` (string, required), `max_results` (int 1..50, default 10, per distributor), `distributors` (array of `LCSC\|TME\|MOUSER`, default all configured), `bypass_cache` (bool, default false: skip cache lookup, still refresh the cache), `quantity` (pieces to order, default 1, section 3.4), `detail` (`compact` default, `full`), `allow_below_spec` (bool, default false, section 3.4 "Below spec") | `SearchResponse` |
-| `search_parts_batch` | `queries` (array of `{query, max_results, quantity}`, 1..20), `distributors`, `bypass_cache`, `detail`, `allow_below_spec` | `{ "results": [SearchResponse...] }` |
-| `get_part` | `distributor` (case-insensitive), `part_number` (distributor part number, or the MPN; spaces are tried as hyphens, then removed: `HCMA0703 2R2 R` -> `HCMA0703-2R2-R`, `HCMA07032R2R`; characters a distributor refuses are dropped, and a TME `E_INPUT_PARAMS_VALIDATION_ERROR` on `symbols[]`/`mpns[]` is `not_found`), `bypass_cache`, `quantity`, `detail` (`full` default: every attribute; `compact`) | `PartLookupResponse` `{found, distributor, part_number, cache, error, reason, identity, part}`; `found: false` instead of a tool error with `reason` `not_found` (unknown), or with `error` (and `reason` null) when the lookup failed. `reason` `out_of_stock`: listed without ships-now stock; `identity` `{part_number, manufacturer, mpn, description}`, and, when the distributor gives the part's data, `part` with `stock` 0, prices as listed and `availability.status` `out_of_stock` (`found: true`: the part number was requested explicitly, section 2); a Mouser catalogue part without a Mouser part number (`N/A`) has the identity only (`found: false`). The listed part is cached with `in_stock = false` and never served from the cache. Lookup per distributor: Mouser one `Exact` part-number search, matched by Mouser number then MPN after normalisation (upper case, letters and digits only; Mouser itself answers `ERA6AEB5361V` with `667-ERA-6AEB5361V`); TME `/products?symbols[]=`, on a miss once more with `mpns[]` (as written and normalised; TME matches `manufacturer_symbols` exactly); LCSC `"LCSC Part"`, on a miss the `"MFR.Part"` trigram index with 3-character chunks of the normalised MPN at the three phases, compared after normalisation (most stock first) |
+| `search_parts` | `query` (string, required), `max_results` (int 1..50, default 10, per distributor), `distributors` (array of `LCSC\|TME\|MOUSER`, default all configured), `bypass_cache` (bool, default false: skip cache lookup, still refresh the cache), `quantity` (pieces to order, default 1, section 3.4), `detail` (`compact` default, `full`), `allow_below_spec` (bool, default false, section 3.4 "Below spec"), `project` (string, optional, section 3.9) | `SearchResponse` |
+| `search_parts_batch` | `queries` (array of `{query, max_results, quantity}`, 1..20), `distributors`, `bypass_cache`, `detail`, `allow_below_spec`, `project` (one per call) | `{ "project": ..., "results": [SearchResponse...] }` |
+| `get_part` | `distributor` (case-insensitive), `part_number` (distributor part number, or the MPN; spaces are tried as hyphens, then removed: `HCMA0703 2R2 R` -> `HCMA0703-2R2-R`, `HCMA07032R2R`; characters a distributor refuses are dropped, and a TME `E_INPUT_PARAMS_VALIDATION_ERROR` on `symbols[]`/`mpns[]` is `not_found`), `bypass_cache`, `quantity`, `detail` (`full` default: every attribute; `compact`), `project` (optional, section 3.9) | `PartLookupResponse` `{project, found, distributor, part_number, cache, error, reason, identity, part}`; `found: false` instead of a tool error with `reason` `not_found` (unknown), or with `error` (and `reason` null) when the lookup failed. `reason` `out_of_stock`: listed without ships-now stock; `identity` `{part_number, manufacturer, mpn, description}`, and, when the distributor gives the part's data, `part` with `stock` 0, prices as listed and `availability.status` `out_of_stock` (`found: true`: the part number was requested explicitly, section 2); a Mouser catalogue part without a Mouser part number (`N/A`) has the identity only (`found: false`). The listed part is cached with `in_stock = false` and never served from the cache. Lookup per distributor: Mouser one `Exact` part-number search, matched by Mouser number then MPN after normalisation (upper case, letters and digits only; Mouser itself answers `ERA6AEB5361V` with `667-ERA-6AEB5361V`); TME `/products?symbols[]=`, on a miss once more with `mpns[]` (as written and normalised; TME matches `manufacturer_symbols` exactly); LCSC `"LCSC Part"`, on a miss the `"MFR.Part"` trigram index with 3-character chunks of the normalised MPN at the three phases, compared after normalisation (most stock first) |
 | `list_distributors` | none | `DistributorStatusResponse`: per distributor `configured`, `available`, `detail` (LCSC: JLCPCB file, part count, source date, download state), `uses_cache`, `cached_parts`, `max_results_per_search`, `jlcpcb{..., field_index{enabled, available, version, rows, built_at, building}}` (LCSC, section 9.3); `quota{minute{used, limit}, day{used, limit}, throttled_until}` (Mouser and TME only, omitted for LCSC; section 3.7 "API quota"; `throttled_until` is null when no rate limit is running); `cache{ttl, parts, fresh_parts, searches, oldest_fetch}`; `ranking{mode, cross_encoder_enabled, ready, model, model_variant, model_revision, model_dir, threads, avg_latency_ms, last_error, max_candidates, weight, timeout}`; `metrics{searches, search_queries, tool_calls, cache_added, rate_limited_calls, cross_encoder_executions, search_queries_by_type}` (section 3.7); `field_index{mode, rows, stale, version, reindexing, incomplete, journal_rows}` (section 3.8, omitted when it cannot be read). Never calls the Mouser/TME APIs |
 | `ping` | none | `{"status":"ok","version":"<build version>"}` (wiring/health check, already implemented) |
 
@@ -2453,6 +2531,10 @@ the query; how to judge a part by `match`, `mismatches` and `unverified`; the pe
 `detail`, the 2-minute rate-limit wait and the cache with `live_calls`), the other tools under 1,000. `search_parts` and `get_part` end with "Field reference: docs/API.md in the KINA repository": the field
 reference, vocabulary, connector details and status values live in `docs/API.md`, not in the descriptions.
 `McpToolsIntegrationTest` and the e2e `mcp` suite check the key phrases and the sizes.
+
+`project` is optional in the schema of the three tools. Its description asks the model to pass it on every call, and
+`search_parts` says the same in one sentence. The tool methods also take the MCP transport context to read the caller
+(section 6); it is not part of the tool schema.
 
 `SearchResponse` JSON (snake_case):
 
@@ -2498,7 +2580,7 @@ reference, vocabulary, connector details and status values live in `docs/API.md`
 }
 ```
 
-Response-level fields: `query_understood` (false when nothing typed was recognised, section 3.4 "Keyword-only
+Response-level fields: `project` (the request's project, section 3.9; omitted when none), `query_understood` (false when nothing typed was recognised, section 3.4 "Keyword-only
 queries"; then `hint` says what to change, every `match` and `exact_matches` is null), `hint` (also, for an understood
 query, when distributors returned nothing: which hard constraints could not be met there, section 3.2 "Empty after the
 hard set"; omitted otherwise),
@@ -2578,9 +2660,9 @@ Tool parameter names are the Java parameter names (`-parameters`), so the tool m
 
 | Method & path | Notes |
 |---|---|
-| `GET /api/v1/parts/search?q=&max_results=&distributors=LCSC,TME&bypass_cache=&quantity=&detail=` | `SearchResponse`; `quantity` 1..10 000 000 (default 1), `detail` `compact` (default) or `full` |
-| `POST /api/v1/parts/search/batch` | body `BatchSearchRequest` (snake_case: `queries[{query, max_results, quantity}]`, `distributors`, `bypass_cache`, `detail`), returns `{results: [...]}` |
-| `GET /api/v1/parts/{distributor}/{*partNumber}?bypass_cache=&quantity=&detail=`, `GET /api/v1/parts/{distributor}?part_number=&bypass_cache=&quantity=&detail=` and `GET /api/v1/parts/lookup?distributor=&part_number=&bypass_cache=&quantity=&detail=` | `PartResponse`; in the path form the part number is the rest of the path, so TME symbols containing `/` work unencoded (`%20` is a space, a `+` in a path is a plus sign); a percent-encoded `%` (`%25`), backslash (`%5C`) or slash (`%2F`) in a path is refused with HTTP 400. The query-parameter forms `?part_number=` and `/lookup` are the documented way for such part numbers (percent-encode the value; `+` as `%2B`, since a `+` in a query string is a space). An MPN works as for `get_part`; a part listed without stock is returned with `stock` 0 and `availability.status` `out_of_stock`; 404 problem with `reason` `not_found` or `out_of_stock` (identity only: then also `identity`) |
+| `GET /api/v1/parts/search?q=&max_results=&distributors=LCSC,TME&bypass_cache=&quantity=&detail=&project=` | `SearchResponse`; `quantity` 1..10 000 000 (default 1), `detail` `compact` (default) or `full` |
+| `POST /api/v1/parts/search/batch?project=` | `project` is a query parameter for the whole batch, not a body field; body `BatchSearchRequest` (snake_case: `queries[{query, max_results, quantity}]`, `distributors`, `bypass_cache`, `detail`), returns `{results: [...]}` |
+| `GET /api/v1/parts/{distributor}/{*partNumber}?bypass_cache=&quantity=&detail=&project=`, `GET /api/v1/parts/{distributor}?part_number=&bypass_cache=&quantity=&detail=&project=` and `GET /api/v1/parts/lookup?distributor=&part_number=&bypass_cache=&quantity=&detail=&project=` | `PartResponse` (no `project` field; the name is recorded only); in the path form the part number is the rest of the path, so TME symbols containing `/` work unencoded (`%20` is a space, a `+` in a path is a plus sign); a percent-encoded `%` (`%25`), backslash (`%5C`) or slash (`%2F`) in a path is refused with HTTP 400. The query-parameter forms `?part_number=` and `/lookup` are the documented way for such part numbers (percent-encode the value; `+` as `%2B`, since a `+` in a query string is a space). An MPN works as for `get_part`; a part listed without stock is returned with `stock` 0 and `availability.status` `out_of_stock`; 404 problem with `reason` `not_found` or `out_of_stock` (identity only: then also `identity`) |
 | `GET /api/v1/distributors` | same as `list_distributors` |
 | `GET /api/v1/metrics/summary` | key counters and every persisted counter and timer as JSON, plus `distributor_quota` (the in-memory API quota usage of Mouser and TME, section 3.7) |
 | `GET /actuator/health`, `GET /actuator/info`, `GET /actuator/prometheus` | management port only (`KINA_METRICS_PORT`, 9090), no authentication (section 3.7); not served on the main port |
@@ -2590,6 +2672,7 @@ Distributor names are case-insensitive everywhere (query, path and JSON body). E
 `urn:kina:problem:{validation|unknown-distributor|not-found|distributor-error|internal}`: validation 400 (with
 `errors[{field, message}]`), unknown distributor 400, not found 404, lookup failures 503 (`not_configured`,
 `unavailable`) / 429 / 504 / 502 with an `error` property, anything else 500 without internals.
+An invalid `project`, or a missing one with `kina.audit.require-project`, is a 400 `validation` problem (section 3.9).
 `/api/**` and `/mcp/**` require a bearer token
 (section 6), except in development mode where missing credentials fall back to the dev admin.
 
@@ -2652,6 +2735,12 @@ the provider) -> `KinaPrincipal(userId, displayName, tokenId)` with `ROLE_USER`.
 (plus `error="invalid_token"` when a token was presented). This header is what makes Claude's MCP
 connector discover the authorization server.
 
+**Caller in MCP tools.** The stateless MCP server runs a tool on a worker thread, where the servlet thread's security
+context is not set. `audit.McpAuditContext` replaces the auto-configured `WebMvcStatelessServerTransport` with one that
+has the same JSON mapper and endpoint and a context extractor. The extractor reads the `KinaPrincipal` on the servlet
+thread, after the security filters, and copies it into the `McpTransportContext`. The tool methods take that context as
+a parameter and read the user id and token id for the audit log (section 3.9).
+
 **Public origin**: `server.forward-headers-strategy=framework` so `X-Forwarded-Proto/Host/Port/Prefix` (and
 `X-Forwarded-For` for the client address) are honoured; `PublicUrlResolver` returns `kina.public-base-url` when set,
 otherwise the request's forwarded origin. All metadata, redirect URIs and `resource_metadata` values use it.
@@ -2661,7 +2750,8 @@ otherwise the request's forwarded origin. All metadata, redirect URIs and `resou
 - **Search** (`GET /`, alias `/search`, the default): a GET form (bookmarkable, no CSRF) with the query `q` (up to 300
   characters), distributor checkboxes (`distributors`; the configured ones are checked by default, none checked means
   every configured one, as in the API), `max_results` (1, 3, 5, 10, 20, 50, capped by `kina.search.max-max-results`),
-  `quantity`, `detail` (`compact` or `full`), `bypass_cache` and `allow_below_spec`. With `q` present it calls
+  `quantity`, `detail` (`compact` or `full`), `bypass_cache`, `allow_below_spec` and a "Project" field (`project`,
+  section 3.9; kept in the URL, marked required with `kina.audit.require-project`). With `q` present it calls
   `PartSearchService.search`, the same path as the MCP tool and the REST API (counted in the metrics like any search),
   and renders the parsed query, the ranking mode and note, the elapsed time, one card per distributor (cache status,
   error, counts, exclusions with their detail, `distributor_query`, hints) and the parts table (rank, match, part
@@ -2682,12 +2772,15 @@ otherwise the request's forwarded origin. All metadata, redirect URIs and `resou
   `kina.tokens.ui-enabled=false` (`KINA_TOKENS_UI_ENABLED`) replaces the tab with a short page explaining that access is
   through Claude's connector and that static tokens are disabled, and makes `POST /tokens` a 404 (existing tokens keep
   working until they expire or are revoked). The Search and Status tabs stay.
-- **Status** (`GET /status`): read from the beans that already hold the values, no new queries: version (as `ping`
+- **Status** (`GET /status`): read mostly from the beans that already hold the values: version (as `ping`
   reports it), mode, public URL, uptime and JVM memory; `DistributorStatusService.status()` for the distributors, the
   cache totals and the ranking; `MetricsGauges` for the cache rows per distributor (parts, fresh, stale, stale stock,
   searches) and per type (the `kina_cache_parts` and `kina_cache_searches` series, as of their last refresh every
   `kina.metrics.save-interval`), users and active tokens; `KinaMetrics.summary()` for the counters; and
   `MetricsBackfill.status()` (last completed run, runs by outcome, amounts moved per counter). Reloading refreshes it.
+  It also shows the audit log (section 3.9): a "Projects" card (the `user_projects` register as of the last gauge
+  refresh, and the requests without a project) and a "Recent requests" card (the newest 50 audited requests, read from
+  `query_audit`). Every signed-in user who can open the tab sees user names, project names and queries of all users.
 
 Keep the pages plain and dependency-free (inline CSS).
 
@@ -2818,7 +2911,7 @@ MCP authorization 2025-11-25 and draft-ietf-oauth-client-id-metadata-document: a
   Their codes and refresh tokens go with them (`ON DELETE CASCADE`). Claude registers a new client on every fresh
   connection when it uses dynamic registration, so without this the table only grows.
 
-## 8. Database schema (Flyway `V1__init.sql` to `V16__metadata_hash.sql`)
+## 8. Database schema (Flyway `V1__init.sql` to `V17__query_audit.sql`)
 
 ```sql
 CREATE TABLE users (
@@ -3046,6 +3139,49 @@ ALTER TABLE part_index   ADD COLUMN metadata_md5 TEXT;   -- PartMetadataHash of 
 CREATE INDEX cached_parts_index_state_idx ON cached_parts (distributor, part_number) INCLUDE (in_stock, metadata_md5);
 CREATE INDEX part_index_state_idx ON part_index (distributor, part_number)
   INCLUDE (extractor_version, in_stock, metadata_md5);
+-- The audit log (DESIGN.md 3.9 "Audit log", 8; v0.17): who asked what, for which project, through which channel. The
+-- migration only adds two tables and their indexes; cached_parts and cached_searches are not touched.
+
+-- One row per audited request (a batch writes one row per query, sharing batch_id). user_id and token_id have no
+-- foreign key, so a row outlives a deleted user or token. Never holds parts, prices, e-mails or secrets.
+CREATE TABLE query_audit (
+  id           BIGSERIAL   PRIMARY KEY,
+  occurred_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  user_id      UUID,                          -- users.id; null when no user was resolved
+  token_id     UUID,                          -- access_tokens.id; null for web sessions and the dev admin
+  client_id    TEXT,                          -- OAuth client of the token; null for static tokens and the web
+  channel      TEXT        NOT NULL,          -- mcp | rest | web
+  operation    TEXT        NOT NULL,          -- search | batch | lookup
+  batch_id     UUID,                          -- groups the rows of one batch call
+  project      TEXT,                          -- normalised spelling (domain.ProjectName)
+  project_key  TEXT,                          -- its lower case, for grouping
+  query        TEXT        NOT NULL,          -- the search text, or the part number of a lookup
+  distributor  TEXT,                          -- lookup only
+  distributors TEXT[]      NOT NULL DEFAULT '{}',  -- requested; empty = every configured distributor
+  quantity     INTEGER,
+  max_results  INTEGER,
+  detail       TEXT,
+  bypass_cache BOOLEAN     NOT NULL DEFAULT false,
+  outcome      TEXT        NOT NULL,          -- ok | error | rejected
+  error        TEXT,                          -- short code or exception class, never a message with secrets
+  duration_ms  INTEGER,
+  results      JSONB       NOT NULL DEFAULT '{}'::jsonb  -- per distributor {returned, cache, live_calls, error, reason}
+);
+CREATE INDEX query_audit_user_time_idx    ON query_audit (user_id, occurred_at DESC);
+CREATE INDEX query_audit_project_time_idx ON query_audit (project_key, occurred_at DESC);
+CREATE INDEX query_audit_time_idx         ON query_audit (occurred_at);
+
+-- The user+project register: one row per user and project, kept forever (the audit purge never touches it).
+CREATE TABLE user_projects (
+  user_id       UUID        NOT NULL,
+  project_key   TEXT        NOT NULL,
+  project       TEXT        NOT NULL,         -- the last spelling seen
+  first_seen_at TIMESTAMPTZ NOT NULL,
+  last_seen_at  TIMESTAMPTZ NOT NULL,
+  requests      BIGINT      NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, project_key)
+);
+CREATE INDEX user_projects_project_idx ON user_projects (project_key);
 ```
 
 `part_index.payload_md5` is informational since V16 (the md5 of the payload when the row last changed). The covering
@@ -3518,6 +3654,10 @@ kina:
       cron: "${KINA_METRICS_BACKFILL_CRON:0 0 6 * * *}"     # daily at 06:00, JVM time zone; also once at the first start
       enabled: ${KINA_METRICS_BACKFILL_ENABLED:true}       # false in src/test/resources/config/application.yml
       batch-size: 2000           # rows re-typed per UPDATE
+  audit:                         # section 3.9: query_audit and user_projects
+    enabled: ${KINA_AUDIT_ENABLED:true}
+    require-project: ${KINA_AUDIT_REQUIRE_PROJECT:false}   # true: requests without a project are refused
+    retention: ${KINA_AUDIT_RETENTION:forever}             # query_audit rows; user_projects is kept forever
   jlcpcb: { data-dir: "${KINA_JLCPCB_DATA_DIR:./data/jlcpcb}", library: "${KINA_JLCPCB_LIBRARY:parts-fts5.db}", base-url: https://bouni.github.io/kicad-jlcpcb-tools/, refresh-after: 5d, check-interval: 1h, max-results-per-search: 200,
             auto-download: true,    # false in src/test/resources/config/application.yml
             pool-size: "${KINA_JLCPCB_POOL_SIZE:4}", pool-wait: "${KINA_JLCPCB_POOL_WAIT:10s}",   # section 9.3
