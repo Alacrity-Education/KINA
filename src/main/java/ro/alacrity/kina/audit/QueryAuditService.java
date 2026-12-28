@@ -115,7 +115,7 @@ public class QueryAuditService {
         Instant at = clock.instant();
         long started = System.nanoTime();
         AuditEntry.AuditEntryBuilder entry = base(asked, AuditOperation.LOOKUP, at)
-                .query(partNumber == null ? "" : partNumber.strip())
+                .query(partNumber == null ? "" : truncate(partNumber.strip()))
                 .distributor(distributor == null ? null : distributor.name())
                 .distributors(distributor == null ? List.of() : List.of(distributor.name()))
                 .quantity(quantity).detail(detail).bypassCache(bypassCache);

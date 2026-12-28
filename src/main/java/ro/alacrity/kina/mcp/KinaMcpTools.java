@@ -72,7 +72,6 @@ public class KinaMcpTools {
             waits, so a call can take up to 2 minutes (rate_limit_waited_ms). Results are cached for 3 days \
             (live_calls 0 and fetched_live false: no distributor call; field_steps_tried: steps read from the \
             index).
-            Pass project (the name of the project the parts are for) on every call; it is recorded for auditing.
             Field reference: docs/API.md in the KINA repository.""";
 
     static final String BATCH_DESCRIPTION = """
