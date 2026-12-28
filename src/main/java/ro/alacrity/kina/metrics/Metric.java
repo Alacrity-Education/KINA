@@ -77,6 +77,10 @@ public enum Metric {
     FIELD_FALLBACKS("kina.field.fallbacks", Type.COUNTER,
             "Searches that took the cached-search path instead of the field-first flow, by reason",
             new TagValues("reason", FieldFallback.codes()), "distributor", "reason"),
+    AUDIT_RECORDS("kina.audit.records", Type.COUNTER,
+            "Rows written to the audit log query_audit by channel (mcp, rest, web)", "channel"),
+    AUDIT_WRITE_FAILURES("kina.audit.write.failures", Type.COUNTER,
+            "Audit log writes that failed (the request itself was answered)"),
 
     // ---- timers (count and total time persisted) ------------------------------------------------------------------
     SEARCH_DURATION("kina.search.duration", Type.TIMER, "Time to answer a search request (single or batch)"),
@@ -111,7 +115,17 @@ public enum Metric {
             "Configured API request limit of the window (kina.distributors.*.quota)", "distributor", "window"),
     DISTRIBUTOR_QUOTA_THROTTLED_UNTIL("kina.distributor.quota.throttled.until", Type.GAUGE,
             "End of the rate limit the distributor last answered with, Unix epoch (0 when not throttled)",
-            "distributor");
+            "distributor"),
+    PROJECT_REQUESTS("kina.project.requests", Type.GAUGE,
+            "Audited requests per user and project (lower case), from the user+project register user_projects",
+            "user_id", "user", "project"),
+    PROJECT_LAST_SEEN("kina.project.last.seen", Type.GAUGE,
+            "Last audited request of a user for a project (lower case), Unix epoch, from user_projects",
+            "user_id", "user", "project"),
+    PROJECT_USERS("kina.project.users", Type.GAUGE, "Users who made audited requests for a project (lower case)", "project"),
+    PROJECTS("kina.projects", Type.GAUGE, "Projects in the user+project register user_projects"),
+    AUDIT_REQUESTS_WITHOUT_PROJECT("kina.audit.requests.without.project", Type.GAUGE,
+            "Rows of query_audit without a project");
 
     /** The meter types. */
     public enum Type { COUNTER, TIMER, GAUGE }
@@ -193,7 +207,7 @@ public enum Metric {
     /** The base unit of a gauge ({@code seconds} for the JLCPCB age and the last backfill run), else null. */
     public String baseUnit() {
         return this == JLCPCB_DATABASE_AGE || this == METRICS_BACKFILL_LAST_RUN
-                || this == DISTRIBUTOR_QUOTA_THROTTLED_UNTIL ? "seconds" : null;
+                || this == DISTRIBUTOR_QUOTA_THROTTLED_UNTIL || this == PROJECT_LAST_SEEN ? "seconds" : null;
     }
 
     /**

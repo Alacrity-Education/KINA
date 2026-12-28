@@ -21,6 +21,8 @@ import java.util.Locale;
 import java.util.function.Supplier;
 
 import static ro.alacrity.kina.metrics.Metric.API_REQUESTS;
+import static ro.alacrity.kina.metrics.Metric.AUDIT_RECORDS;
+import static ro.alacrity.kina.metrics.Metric.AUDIT_WRITE_FAILURES;
 import static ro.alacrity.kina.metrics.Metric.CACHE_PARTS_ADDED;
 import static ro.alacrity.kina.metrics.Metric.CACHE_PARTS_REFRESHED;
 import static ro.alacrity.kina.metrics.Metric.CACHE_SEARCH_LOOKUPS;
@@ -277,6 +279,18 @@ public class KinaMetrics implements RateLimitRetry.Listener {
     /** One REST API request, {@code endpoint} being the matched path pattern. */
     public void apiRequest(String endpoint) {
         safely(() -> store.increment(API_REQUESTS.key(endpoint)));
+    }
+
+    // ---- audit ----------------------------------------------------------------------------------------------------
+
+    /** One {@code query_audit} row written for a request on {@code channel} ({@code mcp}, {@code rest}, {@code web}). */
+    public void auditRecorded(String channel) {
+        safely(() -> store.increment(AUDIT_RECORDS.key(channel)));
+    }
+
+    /** A failed {@code query_audit} write (the request itself went on). */
+    public void auditWriteFailed() {
+        safely(() -> store.increment(AUDIT_WRITE_FAILURES.key()));
     }
 
     // ---- security -------------------------------------------------------------------------------------------------

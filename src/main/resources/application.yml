@@ -117,6 +117,10 @@ kina:
       cron: "${KINA_METRICS_BACKFILL_CRON:0 0 6 * * *}"     # daily at 06:00, JVM time zone; also once at the first start
       enabled: ${KINA_METRICS_BACKFILL_ENABLED:true}
       batch-size: 2000           # rows re-typed per UPDATE
+  audit:                         # the audit log: query_audit and user_projects (DESIGN.md 3.9)
+    enabled: ${KINA_AUDIT_ENABLED:true}
+    require-project: ${KINA_AUDIT_REQUIRE_PROJECT:false}   # true: searches and lookups without a project are refused
+    retention: ${KINA_AUDIT_RETENTION:forever}             # query_audit rows; user_projects is kept forever
   jlcpcb: { data-dir: "${KINA_JLCPCB_DATA_DIR:./data/jlcpcb}", library: "${KINA_JLCPCB_LIBRARY:parts-fts5.db}", base-url: https://bouni.github.io/kicad-jlcpcb-tools/, refresh-after: 5d, check-interval: 1h, max-results-per-search: 200,
             auto-download: true, pool-size: "${KINA_JLCPCB_POOL_SIZE:4}", pool-wait: "${KINA_JLCPCB_POOL_WAIT:10s}",
             field-index: { enabled: "${KINA_JLCPCB_FIELD_INDEX_ENABLED:false}", threads: "${KINA_JLCPCB_FIELD_INDEX_THREADS:0}" } }   # DESIGN.md 9.3

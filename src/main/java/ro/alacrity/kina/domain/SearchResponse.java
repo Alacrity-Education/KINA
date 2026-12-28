@@ -18,8 +18,10 @@ import java.util.List;
  *                        relaxed and no substitutes are returned, DESIGN.md 3.2); else null (omitted)
  * @param currencies      the currencies of the prices in this response, sorted (LCSC USD, TME and Mouser EUR by
  *                        default); prices are never converted
+ * @param project         the request's {@code project} as recorded in the audit log (DESIGN.md 3.9), null (omitted)
+ *                        when none was given; set by the entry point after the search, never seen by it
  */
-@JsonPropertyOrder({"query", "parsed", "query_understood", "hint", "ranking", "ranking_note", "currencies",
+@JsonPropertyOrder({"project", "query", "parsed", "query_understood", "hint", "ranking", "ranking_note", "currencies",
         "distributors"})
 public record SearchResponse(
         @JsonProperty("query") String query,
@@ -29,7 +31,8 @@ public record SearchResponse(
         @JsonProperty("distributors") List<DistributorResult> distributors,
         @JsonProperty("query_understood") boolean queryUnderstood,
         @JsonProperty("hint") @JsonInclude(JsonInclude.Include.NON_NULL) String hint,
-        @JsonProperty("currencies") List<String> currencies
+        @JsonProperty("currencies") List<String> currencies,
+        @JsonProperty("project") @JsonInclude(JsonInclude.Include.NON_NULL) String project
 ) {
 
     /** {@link #hint} of a query without parametric understanding. */
@@ -40,6 +43,19 @@ public record SearchResponse(
     public SearchResponse {
         distributors = distributors == null ? List.of() : List.copyOf(distributors);
         currencies = currencies == null ? List.of() : List.copyOf(currencies);
+    }
+
+    /** Without a project. */
+    public SearchResponse(String query, ParsedQueryResponse parsed, RankingMode ranking, String rankingNote,
+                          List<DistributorResult> distributors, boolean queryUnderstood, String hint,
+                          List<String> currencies) {
+        this(query, parsed, ranking, rankingNote, distributors, queryUnderstood, hint, currencies, null);
+    }
+
+    /** This response with {@code project} set (null leaves it out). */
+    public SearchResponse withProject(String project) {
+        return new SearchResponse(query, parsed, ranking, rankingNote, distributors, queryUnderstood, hint, currencies,
+                project);
     }
 
     /** An understood query; currencies taken from the returned parts. */
