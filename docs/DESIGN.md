@@ -255,8 +255,9 @@ requested rating meets the request but is not **confirmed** (`Verdict.UNVERIFIED
      the "Cache model" when the live search fails: status `stale`).
 2. Call `DistributorClient.search(query, offset, limit)` page by page with `limit = maxPageSize()` (the first page is
    shortened so pages end on a page boundary) and `offset += limit`, until `window` in-stock parts are collected
-   **and at least one of them is confirmed** (meets the request with every requested rating stated: a rating is never
-   in the phrase, so the parts that satisfy it often sit on later pages), the distributor reports no more results
+   **and at least one of them is confirmed** (meets the request with every requested rating stated and every stated
+   hard constraint confirmed, match class complete, section 3.3: a rating is never in the phrase, so the parts that
+   satisfy it often sit on later pages; a part that states only a rating is no confirmation), the distributor reports no more results
    (`hasMore == false`), `max-pages-per-search` (Mouser 1, TME 3, LCSC 1) is hit, or the next page would not finish
    before the distributor deadline (estimated from the previous page's active time, rate-limit waits excluded). Paging
    is driven by **raw record offsets**,
@@ -560,7 +561,8 @@ search(request, distributor D):            # D is Mouser or TME
             candidates even when the cached list is enough), the next ones while not enough + the parts of the
             request's fresh cached list (cached_searches, what the cached-search path would serve) + the parts this
             request received live, both when they pass the Java check and the ladder kinds still in the step
-      if #(cands that pass the Java check) >= max_results and one of them is confirmed: stop          # enough
+      if #(cands that pass the Java check and confirm a stated parameter) >= max_results
+         and one of them is confirmed: stop                                                             # enough
       if a call of this request failed: next step                                        # index only, no call
       if the step's phrase was already tried in this request: next step
       if the journal has a fresh row for (D, phrase): count a journal hit, next step                   # asked already
@@ -577,8 +579,15 @@ search(request, distributor D):            # D is Mouser or TME
 ```
 
 *Enough* is at least `max_results` candidates that pass the Java check (`Check.returnable`: not excluded by a
-constraint, not below spec unless `allow_below_spec`) and at least one confirmed (meets the request with every
-requested rating stated; with `allow_below_spec` a below-spec part counts). The hard constraints (`H`) are in every
+constraint, not below spec unless `allow_below_spec`) and are not of the none match class (`Check.counts`: they
+confirm at least one stated parameter, section 3.3), and at least one confirmed (`Check.confirmed`: meets the request
+with every requested rating stated and is of the complete match class, every stated hard constraint confirmed; with
+`allow_below_spec` a below-spec part counts). Before v0.17.1 a part only had to state the requested ratings to be
+confirmed and every returnable part counted: the field query keeps the rows that do not state a column, so for
+`10uF X7R 0805 25V` filament lamps and JFETs of unknown family that state 28 V answered the request from the index
+and the distributor was never asked; for `330pF C0G 1206` (no rating) a crimp terminal and lamps did (validation
+2026-12-28). Such parts are still returned when they are found, last and flagged (section 3.3 "Match class"), but they
+never end a step. The hard constraints (`H`) are in every
 step, so only the relaxable kinds are loosened, in the order of the ladder. **Ratings are not filtered in SQL**
 (project decision 2026-10-09): the ratings (`R`) are never in a step's filter, they only order the candidates (a part
 that states every requested rating and meets it first, section 3.8), so a part below spec reaches the Java check,
@@ -741,8 +750,9 @@ did not read (only the family graded, `match` 1.0) still ranked above the stale 
 9.6); now they are partial (and a `Mounting: THT` part contradicts the chip package, section 3.4 "Hard constraints").
 Parts of the none class are kept, not dropped, also on the field path when a confirmed part exists: they come last and
 are flagged (`match` 0, `unverified`), a hard constraint already removes every part whose known attribute contradicts
-the request, and dropping them would change `returned` and the paging and relaxation decisions of the field-first flow
-(which count returnable parts) and would hide the only answer when the extractor misses the family of a right part.
+the request, and dropping them would change `returned` and would hide the only answer when the extractor misses the
+family of a right part. They do not count towards the enough rule of the field index (section 3.2 "Field-first
+flow"), and none of them confirms a request.
 The match grade, `mismatches`, `unverified` and `below_spec` of every part (section 3.4) come from the same
 assessment; when the query was not understood (`ParsedQuery.understood()` false) every match grade is null.
 
@@ -2322,7 +2332,11 @@ dropped; `R` and `S` are in no step's filter; the last step holds `H` only, the 
 returns, below-spec parts included. Free text is a ranking signal
 (never in the grade): with `K` in the step the superset is required for the parts that state every keyword the way the
 lexical score finds it and carry a requested part number as an MPN prefix. The query returns
-`distributor, part_number, confirmed` ordered by the requested ratings (`FieldSql.rated`: per rating 2 when the part
+`distributor, part_number, confirmed` ordered by whether the part states the requested family (`FieldSql.familyKnown`:
+a row of unknown family last; it states nothing the request asks for beyond, at most, a rating, and ordered by the
+ratings first, 28 V filament lamps filled the 100 rows of `10uF X7R 0805 25V` at TME ahead of every capacitor,
+validation 2026-12-28; the stated-only form states the family, so its rows stay first), then by the requested ratings
+(`FieldSql.rated`: per rating 2 when the part
 states it and meets it, 1 when it does not state it, 0 when it is below spec) descending, then by `confirmed` (the
 part states every column the step compares) descending, then by the soft kinds, then by key (the LCSC dialect
 orders differently, section 9.3), at most
@@ -3439,8 +3453,8 @@ The account's token only works with **API v2** (OAuth2 client credentials); the 
      place by stock among the rows that state the ratings, as in an FTS window, so the counts tell the caller that
      `allow_below_spec` would find parts (e2e: `electrolytic capacitor 470uF 35V 105°C 5000h THT`). LCSC has no quota
      and the FTS search fills the places they leave.
-  3. **Relaxation.** A step that has not *enough* (fewer than `max_results` candidates that pass the Java check, or
-     none confirmed: the rule of the field-first flow, `FieldRelaxation.enough`) is followed by the next step of
+  3. **Relaxation.** A step that has not *enough* (fewer than `max_results` candidates that pass the Java check and
+     confirm a stated parameter, or none confirmed: the rule of the field-first flow, `FieldRelaxation.enough`) is followed by the next step of
      `FieldQuery.steps()` (free text first, then the ladder kinds in `@Relax` order), read the same way; a step that
      has enough ends the loop, also when the window is not full (the FTS search fills it). Until v0.15 the loop
      stopped on the rows the SQL matched (`total >= window`) and fetched twice the window as a patch for the rows the

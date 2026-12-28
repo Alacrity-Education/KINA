@@ -27,7 +27,8 @@ import java.util.regex.Pattern;
  * {@link SqliteFieldSql}) render the same predicates; only the column access (JSON keys, arrays, lists) and the free
  * text differ. Every value predicate keeps NULL columns and compares the bare column with constants.
  *
- * <p>The statement returns {@code distributor, part_number, confirmed} ordered by the requested ratings
+ * <p>The statement returns {@code distributor, part_number, confirmed} ordered by whether the part states the requested
+ * family (a row of unknown family last, {@link #familyKnown}), then by the requested ratings
  * ({@link FieldQuery#ratings()}, {@link #rated}: per rating 2 when the part states it and meets it, 1 when it does not
  * state it, 0 when it is below spec) descending, then by {@code confirmed} (the part states every column of the step's
  * constraint predicates) descending, then by the soft kinds it matches, then by distributor and part number, so the
@@ -120,8 +121,20 @@ public abstract class FieldSql {
         String soft = order(query.soft(), params);
         params.add(limit);
         return new Statement("SELECT distributor, part_number, (" + confirmed(body) + ") AS confirmed FROM "
-                + body.from() + " ORDER BY " + (rated == null ? "" : rated + " DESC, ") + "confirmed DESC, " + soft
-                + "distributor, part_number LIMIT ?", params);
+                + body.from() + " ORDER BY " + familyKnown(body) + (rated == null ? "" : rated + " DESC, ")
+                + "confirmed DESC, " + soft + "distributor, part_number LIMIT ?", params);
+    }
+
+    /**
+     * The first order term followed by {@code ", "}, empty when the request names no family: a row of the requested
+     * family before a row of unknown family. The superset keeps a row of unknown family (the extractor may have missed
+     * the family of a right part), but such a row states nothing the request asks for beyond, at most, a rating; ordered
+     * by the ratings first, rows like a 28 V filament lamp for {@code 10uF X7R 0805 25V} filled the
+     * {@code max-candidates} rows ahead of every capacitor (validation 2026-12-28). The first tier of the order (the
+     * stated-only form) states the family, so it stays first.
+     */
+    protected String familyKnown(Body body) {
+        return body.familyStated().isEmpty() ? "" : "(" + String.join(" AND ", body.familyStated()) + ") DESC, ";
     }
 
     /**

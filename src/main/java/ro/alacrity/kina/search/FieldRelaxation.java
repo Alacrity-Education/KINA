@@ -78,11 +78,13 @@ class FieldRelaxation {
 
     /**
      * Enough candidates for a request of {@code target} results: at least {@code target} of them pass the Java check
-     * ({@code passing}) and at least one of them is {@code confirmed} (meets the request with every requested rating
-     * stated).
+     * ({@code passing}) and are {@code counted} (confirm at least one stated parameter: a part of unknown family that
+     * states only a rating is no answer), and at least one of them is {@code confirmed} (meets the request with every
+     * requested rating stated and every stated hard constraint confirmed).
      */
-    static boolean enough(Collection<Part> passing, int target, Predicate<Part> confirmed) {
-        return passing.size() >= target && passing.stream().anyMatch(confirmed);
+    static boolean enough(Collection<Part> passing, int target, Predicate<Part> counted, Predicate<Part> confirmed) {
+        return passing.stream().filter(counted).limit(target).count() >= target
+                && passing.stream().anyMatch(confirmed);
     }
 
     /** The candidates loaded, enriched and checked at a time for {@code target} results: {@code max(2 x target, 20)}. */

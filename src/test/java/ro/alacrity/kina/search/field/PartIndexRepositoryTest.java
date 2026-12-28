@@ -77,6 +77,29 @@ class PartIndexRepositoryTest {
         return index.coverage().get(Distributor.MOUSER).stale();
     }
 
+    private static Part mouser(String number, String description, String category, String pkg, String volts) {
+        return new Part(Distributor.MOUSER, number, "ACME", number, description, category, pkg, 100, 1, 1,
+                List.of(new PriceBreak(1, new BigDecimal("0.10"), "EUR")), null, null,
+                "https://example.invalid/" + number, Map.of("Voltage", volts), Map.of(),
+                Instant.now().truncatedTo(ChronoUnit.SECONDS));
+    }
+
+    @Test
+    void aRowOfTheRequestedFamilyComesBeforeARowOfUnknownFamilyWhateverRatingItStates() {
+        // production 2026-12-28: 28V filament lamps (no family) filled the candidates of 10uF X7R 0805 25V ahead of
+        // the 16V capacitors (below spec) and of every capacitor that does not state its voltage
+        partCache.upsertAll(List.of(
+                mouser("0-LAMP", "Filament lamp: miniature; T1-3/4 MG; 28VAC; 28VDC; white",
+                        "Miniature light sources", null, "28V"),
+                mouser("1-CAP16", "MLCC 10uF 16V X7R 0805 10%", "Ceramic Capacitors", "0805", "16V")));
+        assertThat(jdbc.sql("SELECT family FROM part_index WHERE part_number = '0-LAMP'").query(String.class)
+                .optional()).as("the lamp has no family").isEmpty();
+        FieldQuery query = FieldQueryBuilder.build(new ro.alacrity.kina.search.QueryParser().parse("10uF X7R 0805 25V"),
+                ro.alacrity.kina.search.ConstraintPolicy.DEFAULTS, Distributor.MOUSER);
+        assertThat(index.query(query, 10).stream().map(PartIndexRepository.Hit::partNumber))
+                .containsExactly("1-CAP16", "0-LAMP");
+    }
+
     @Test
     void theWriteTimeHashIsTheHashOfTheStoredPayload() {
         Part part = part("H1");

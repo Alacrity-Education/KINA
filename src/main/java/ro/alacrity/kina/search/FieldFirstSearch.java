@@ -348,7 +348,7 @@ final class FieldFirstSearch {
 
         private boolean enough(List<Part> passing) {
             Predicate<Part> confirmed = p -> check.confirmed(p, allowBelowSpec);
-            return FieldRelaxation.enough(passing, target, confirmed);
+            return FieldRelaxation.enough(passing, target, check::counts, confirmed);
         }
 
         /** The parts of {@code hits}, loaded once per request and enriched, in hit order. */

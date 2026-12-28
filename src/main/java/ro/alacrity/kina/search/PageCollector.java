@@ -76,9 +76,13 @@ final class PageCollector {
             return v == RankingService.Verdict.MEETS || v == RankingService.Verdict.UNVERIFIED_RATING;
         }
 
-        /** True when the part meets the request with every requested rating stated: paging stops only for such parts. */
+        /**
+         * True when the part meets the request with every requested rating stated and every stated hard constraint
+         * confirmed (match class complete, DESIGN.md 3.3): paging stops only for such parts. A part that does not state
+         * the value, the package or the family asked for is no confirmation, whatever rating it states.
+         */
         boolean confirmed(Part part) {
-            return verdict(part) == RankingService.Verdict.MEETS;
+            return verdict(part) == RankingService.Verdict.MEETS && complete(part);
         }
 
         /** True when the part would be returned: it meets the request, or it is only below spec and that is allowed. */
@@ -89,11 +93,37 @@ final class PageCollector {
 
         /**
          * True when the part counts as confirmed for the field index's enough rule: it meets the request with every
-         * rating stated, or, with {@code allowBelowSpec}, it is only below spec.
+         * rating stated, or, with {@code allowBelowSpec}, it is only below spec; and every stated hard constraint is
+         * confirmed (match class complete, DESIGN.md 3.3).
          */
         boolean confirmed(Part part, boolean allowBelowSpec) {
             RankingService.Verdict v = verdict(part);
-            return v == RankingService.Verdict.MEETS || allowBelowSpec && v == RankingService.Verdict.BELOW_SPEC;
+            return (v == RankingService.Verdict.MEETS || allowBelowSpec && v == RankingService.Verdict.BELOW_SPEC)
+                    && complete(part);
+        }
+
+        /**
+         * True when the part counts towards the {@code max_results} of the field index's enough rule: it confirms at
+         * least one stated parameter (match class complete or partial, DESIGN.md 3.3). A part of the none class (a
+         * part of unknown family that a NULL-keeping rule of the field query brought in) is still returned, last and
+         * flagged, but it is no answer to the request.
+         */
+        boolean counts(Part part) {
+            return matchClass(part) != DeterministicRanker.MatchClass.NONE;
+        }
+
+        private boolean complete(Part part) {
+            return matchClass(part) == DeterministicRanker.MatchClass.COMPLETE;
+        }
+
+        DeterministicRanker.MatchClass matchClass(Part part) {
+            try {
+                DeterministicRanker.MatchClass c = ranking.matchClass(parsed, part, checks);
+                return c == null ? DeterministicRanker.MatchClass.COMPLETE : c;
+            } catch (RuntimeException e) {
+                log.warn("grading {} against '{}' failed", part.key(), parsed.normalizedKey(), e);
+                return DeterministicRanker.MatchClass.COMPLETE;
+            }
         }
 
         RankingService.Verdict verdict(Part part) {

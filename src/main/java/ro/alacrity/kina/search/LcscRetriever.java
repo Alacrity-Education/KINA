@@ -207,7 +207,8 @@ final class LcscRetriever implements DistributorRetriever {
             belowSpec = stepBelow;
             total = stepTotal[0];
             used = step;
-            return FieldRelaxation.enough(parts, target, p -> check.confirmed(p, allowBelowSpec));
+            return FieldRelaxation.enough(parts, target, check::counts,
+                    p -> check.confirmed(p, allowBelowSpec));
         }
 
         @Override

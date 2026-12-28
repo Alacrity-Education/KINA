@@ -340,6 +340,18 @@ public class RankingService {
     }
 
     /**
+     * The match class of the part as the ranking orders it (DESIGN.md 3.3 "Match class"), with the checks of the
+     * request: {@code COMPLETE} when the query was not understood (nothing is graded) and for a part the query names by
+     * part number (it keeps its place first whatever its class).
+     */
+    DeterministicRanker.MatchClass matchClass(ParsedQuery query, Part part, PartChecks checks) {
+        if (!query.understood() || !PartNumbers.requestedBy(query, part).isEmpty()) {
+            return DeterministicRanker.MatchClass.COMPLETE;
+        }
+        return checks.assessment(query, part, () -> safeAssess(query, part, checks)).matchClass();
+    }
+
+    /**
      * Ranks for an order of {@code options.quantity()} pieces (DESIGN.md 3.3 and 3.4). Parts whose known attribute
      * contradicts a hard constraint ({@link ConstraintPolicy}, {@code kina.search.hard-constraints}) are removed and
      * counted ({@link RankedResults#excludedBy}, per constraint {@link RankedResults#excludedDetailBy}); parts with a known rating below the request are removed and counted

@@ -364,6 +364,101 @@ class FieldFirstSearchTest {
         assertThat(mouser.asked).hasSize(1);
     }
 
+    /**
+     * A part of unknown family that states only a rating, as the filament lamps and JFETs of the production cache
+     * (validation 2026-12-28): the NULL-keeping field query brings it in, but it is no answer to the request.
+     */
+    private static Part unknownFamily(String number, String description, String volts) {
+        return RankingFixtures.part(Distributor.MOUSER, number, "EAO", number, description, "Miniature light sources",
+                null, 50, "2.40", Map.of("Voltage", volts), Map.of()).toBuilder().fetchedAt(null).build();
+    }
+
+    private static List<Part> lamps(int count) {
+        List<Part> out = new ArrayList<>();
+        for (int i = 1; i <= count; i++) {
+            out.add(unknownFamily("10-13" + i + ".1249", "Filament lamp: miniature; T1-3/4 MG; 28VAC; 28VDC; white",
+                    "28V"));
+        }
+        return out;
+    }
+
+    private void assertUnknownFamily(List<Part> parts) {
+        for (Part p : parts) {
+            assertThat(jdbc.sql("SELECT family FROM part_index WHERE distributor = 'MOUSER' AND part_number = ?")
+                    .param(p.distributorPartNumber()).query(String.class).optional())
+                    .as("the fixture %s is indexed without a family", p.distributorPartNumber()).isEmpty();
+        }
+    }
+
+    @Test
+    void partsOfUnknownFamilyThatOnlyStateARatingNeverMakeAStepEnough() {
+        // production 2026-12-28: the cache held only 16V 10uF X7R 0805 capacitors (below spec) and parts of unknown
+        // family stating 25V or more; the lamps answered the request and the distributor was never asked
+        cache(mlccs("S", 3, "X7R", 16));
+        List<Part> lamps = lamps(12);
+        cache(lamps);
+        assertUnknownFamily(lamps);
+        mouser.answer(phrases().getFirst(), mlccs("N", 5, "X7R", 25));
+        service("on");
+
+        DistributorResult result = search(QUERY, 3);
+        assertThat(mouser.asked).as("the distributor is asked").containsExactly(phrases().getFirst());
+        assertThat(result.fetchedLive()).isTrue();
+        assertThat(result.returned()).isEqualTo(3);
+        assertThat(numbers(result)).as("the capacitors, not the lamps").allMatch(n -> n.startsWith("N"));
+        assertThat(journal.find(Distributor.MOUSER, DistributorPhraser.phraseKey(phrases().getFirst())))
+                .isPresent();
+
+        // the same request again: the capacitors received are in the index now, no further call
+        DistributorResult again = search(QUERY, 3);
+        assertThat(again.fetchedLive()).isFalse();
+        assertThat(numbers(again)).allMatch(n -> n.startsWith("N"));
+        assertThat(mouser.asked).hasSize(1);
+    }
+
+    @Test
+    void partsOfUnknownFamilyNeverMakeAStepEnoughWithoutARatingEither() {
+        // production 2026-12-28: "330pF C0G 1206" with no such capacitor cached returned a crimp terminal and lamps
+        String query = "330pF C0G 1206";
+        List<Part> junk = new ArrayList<>(lamps(6));
+        junk.add(unknownFamily("1-160759-1", "Terminal: flat; 6.3mm; 0.8mm; female; crimped; straight", "250V"));
+        cache(junk);
+        assertUnknownFamily(junk);
+        var parsed = parser.parse(query);
+        String phrase = DistributorPhraser.phrase(Distributor.MOUSER, parsed);
+        String first = phrase != null ? phrase : parsed.originalText();
+        List<Part> caps = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) {
+            caps.add(RankingFixtures.part(Distributor.MOUSER, "C" + i, "KEMET", "C1206C331J5GAC" + i,
+                    "MLCC 330pF 50V C0G 1206 5%", "Ceramic Capacitors", "1206", 1000, "0.10", Map.of(), Map.of())
+                    .toBuilder().fetchedAt(null).build());
+        }
+        mouser.answer(first, caps);
+        service("on");
+
+        DistributorResult result = search(query, 3);
+        assertThat(mouser.asked).as("the distributor is asked").containsExactly(first);
+        assertThat(numbers(result)).as("the capacitors, not the junk").allMatch(n -> n.startsWith("C"));
+    }
+
+    @Test
+    void aStepWithoutACompleteMatchIsNotEnough() {
+        // the capacitors state the family and the voltage but no capacitance and no package: partial, never confirmed
+        List<Part> vague = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            vague.add(RankingFixtures.part(Distributor.MOUSER, "V" + i, "YAGEO", "MPN-V" + i, "Ceramic capacitor 25V",
+                    "Ceramic Capacitors", null, 1000, "0.10", Map.of("Voltage", "25V"), Map.of())
+                    .toBuilder().fetchedAt(null).build());
+        }
+        cache(vague);
+        mouser.answer(phrases().getFirst(), mlccs("N", 5, "X7R", 25));
+        service("on");
+
+        DistributorResult result = search(QUERY, 3);
+        assertThat(mouser.asked).containsExactly(phrases().getFirst());
+        assertThat(numbers(result)).as("the complete matches first").allMatch(n -> n.startsWith("N"));
+    }
+
     @Test
     void relaxingOneStepCallsTheRelaxedPhraseAndTheJournalPreventsARepeat() {
         mouser.answer(phrases().getFirst(), mlccs("A", 1, "X7R", 25));
