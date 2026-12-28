@@ -1,20 +1,27 @@
 package ro.alacrity.kina.web;
 
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.servlet.ModelAndView;
+import ro.alacrity.kina.audit.QueryAuditRepository;
+import ro.alacrity.kina.audit.QueryAuditRepository.RecentRequest;
+import ro.alacrity.kina.audit.QueryAuditRepository.UserProject;
 import ro.alacrity.kina.config.KinaProperties;
 import ro.alacrity.kina.distributor.ApiQuotaTracker;
 import ro.alacrity.kina.domain.Distributor;
 import ro.alacrity.kina.domain.DistributorStatusResponse;
 import ro.alacrity.kina.domain.MetricsSummary;
+import ro.alacrity.kina.domain.ProjectName;
 import ro.alacrity.kina.metrics.KinaMetrics;
 import ro.alacrity.kina.metrics.MetricsBackfill;
 import ro.alacrity.kina.metrics.MetricsGauges;
 import ro.alacrity.kina.metrics.MetricsGauges.CacheCounts;
+import ro.alacrity.kina.metrics.ProjectGauges;
 import ro.alacrity.kina.search.DistributorStatusService;
 
 import java.lang.management.ManagementFactory;
@@ -25,13 +32,19 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.UUID;
 
 /**
  * The Status tab of the web UI (DESIGN.md section 6, "Web UI"): {@code GET /status}. Server-rendered from the beans
  * that already hold the values: {@link DistributorStatusService} (distributors, cache totals, ranking),
  * {@link MetricsGauges} (cache rows per distributor and type, users, tokens; as of their last refresh),
  * {@link KinaMetrics#summary()} (counters) and {@link MetricsBackfill#status()}. Reloading the page refreshes it.
+ *
+ * <p>The audit cards are visible to every signed-in user: the user+project register ({@link ProjectGauges#register()},
+ * as of its last refresh) and the newest audited requests, read from {@code query_audit} on each request and optionally
+ * filtered by {@code ?project=} and {@code ?user=}. A user name that is an e-mail address is never shown.
  */
+@Slf4j
 @Controller
 public class StatusPageController {
 
@@ -42,7 +55,12 @@ public class StatusPageController {
     @Autowired private MetricsGauges gauges;
     @Autowired private MetricsBackfill backfill;
     @Autowired private ApiQuotaTracker quota;
+    @Autowired private ProjectGauges projects;
+    @Autowired private QueryAuditRepository audit;
     @Value("${spring.ai.mcp.server.version:dev}") private String version;
+    private volatile boolean auditFailing;
+
+    private static final int RECENT_REQUESTS = 50;
 
     /** The system card. */
     public record SystemInfo(String version, String mode, String baseUrl, String uptime, long memoryUsedMb,
@@ -69,8 +87,14 @@ public class StatusPageController {
     public record QuotaRow(String distributor, String minute, String day, Instant throttledUntil) {
     }
 
+    /** One row of the Projects card. */
+    public record ProjectRow(String user, String project, long requests, Instant firstSeen, Instant lastSeen) {
+    }
+
     @GetMapping("/status")
-    public ModelAndView status(Authentication authentication) {
+    public ModelAndView status(Authentication authentication,
+                               @RequestParam(name = "project", required = false) String project,
+                               @RequestParam(name = "user", required = false) String user) {
         ModelAndView view = WebTabs.view("status", WebTabs.STATUS, WebTabs.user(authentication));
         view.addObject("system", system());
         DistributorStatusResponse status = distributorStatus.status();
@@ -98,8 +122,65 @@ public class StatusPageController {
                 .map(e -> new QuotaRow(e.getKey().name(), e.getValue().minute().text(), e.getValue().day().text(),
                         e.getValue().throttledUntil())).toList());
         view.addObject("users", new Users(gauges.usersKnown(), gauges.usersRevoked(), gauges.tokensActive()));
+        view.addObject("projectRows", projects.register().stream().map(StatusPageController::projectRow).toList());
+        view.addObject("withoutProject", projects.withoutProject());
+        String projectFilter = blankToNull(project);
+        String userFilter = blankToNull(user);
+        view.addObject("projectFilter", projectFilter);
+        view.addObject("userFilter", userFilter);
+        view.addObject("recentRequests", recentRequests(projectFilter, userFilter));
         view.addObject("now", Instant.now());
         return view;
+    }
+
+    /** The newest audited requests, null when the audit log cannot be read (the page is still shown). */
+    private List<RecentRequest> recentRequests(String project, String user) {
+        try {
+            List<RecentRequest> rows = audit.recent(RECENT_REQUESTS, projectKey(project), user).stream()
+                    .map(r -> new RecentRequest(r.at(), r.userId(), shownUser(r.user(), r.userId()), r.project(),
+                            r.channel(), r.operation(), r.query(), r.distributor(), r.outcome(), r.durationMs(),
+                            r.returned()))
+                    .toList();
+            auditFailing = false;
+            return rows;
+        } catch (RuntimeException e) {
+            if (!auditFailing) {
+                auditFailing = true;
+                // the class only: the message can hold the filter values
+                log.warn("Reading the audit log for the Status tab failed: {}", e.getClass().getSimpleName());
+            }
+            return null;
+        }
+    }
+
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.strip();
+    }
+
+    /** The grouping key of a project filter; a value that is no project name matches nothing. */
+    private static String projectKey(String project) {
+        if (project == null) {
+            return null;
+        }
+        try {
+            ProjectName name = ProjectName.parse(project);
+            return name == null ? null : name.key();
+        } catch (IllegalArgumentException e) {
+            return project.toLowerCase(Locale.ROOT);
+        }
+    }
+
+    private static ProjectRow projectRow(UserProject p) {
+        return new ProjectRow(shownUser(p.user(), p.userId()), p.project(), p.requests(), p.firstSeen(),
+                p.lastSeen());
+    }
+
+    /** The display name; a name that is an e-mail address (the login's last resorts) becomes a short user id. */
+    static String shownUser(String name, UUID userId) {
+        if (name != null && !name.contains("@")) {
+            return name;
+        }
+        return userId == null ? "unknown" : "user " + userId.toString().substring(0, 8);
     }
 
     /** Every type with cached parts or searches, sorted; per distributor its parts then its searches. */
