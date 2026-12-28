@@ -175,12 +175,9 @@ public class StatusPageController {
                 p.lastSeen());
     }
 
-    /** The display name; a name that is an e-mail address (the login's last resorts) becomes a short user id. */
+    /** The shown user name ({@link QueryAuditRepository#shownUser}). */
     static String shownUser(String name, UUID userId) {
-        if (name != null && !name.contains("@")) {
-            return name;
-        }
-        return userId == null ? "unknown" : "user " + userId.toString().substring(0, 8);
+        return QueryAuditRepository.shownUser(name, userId);
     }
 
     /** Every type with cached parts or searches, sorted; per distributor its parts then its searches. */

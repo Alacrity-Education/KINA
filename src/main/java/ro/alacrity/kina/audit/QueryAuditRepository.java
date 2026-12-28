@@ -150,6 +150,18 @@ public class QueryAuditRepository {
         return n == null ? 0 : n;
     }
 
+    /**
+     * The user name shown on the Status tab and in the {@code user} tag of the project gauges: the display name, or,
+     * when it is missing or an e-mail address (the login's last resort), {@code user <first 8 characters of the id>}.
+     * E-mail addresses are never shown.
+     */
+    public static String shownUser(String name, UUID userId) {
+        if (name != null && !name.isBlank() && !name.contains("@")) {
+            return name;
+        }
+        return userId == null ? "unknown" : "user " + userId.toString().substring(0, 8);
+    }
+
     private static String arrayLiteral(List<String> values) {
         List<String> quoted = new ArrayList<>(values.size());
         for (String v : values) {

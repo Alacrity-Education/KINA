@@ -30,7 +30,8 @@ import static ro.alacrity.kina.metrics.Metric.PROJECT_USERS;
  * one, per project its users, the number of projects and the audited requests without a project. Recomputed from
  * {@code user_projects} and {@code query_audit} every {@code kina.metrics.save-interval}; a failed refresh keeps the
  * previous values and is logged once at WARN. The {@code user} tag is the user's display name (else the provider
- * subject), {@code user_id} keeps two users of the same name apart, {@code project} is the project in lower case.
+ * subject; never an e-mail address, {@link QueryAuditRepository#shownUser}), {@code user_id} keeps two users of
+ * the same name apart, {@code project} is the project in lower case.
  */
 @Slf4j
 @Component
@@ -70,7 +71,8 @@ public class ProjectGauges {
             List<MultiGauge.Row<?>> lastSeenRows = new ArrayList<>();
             Map<String, Long> usersPerProject = new TreeMap<>();
             for (UserProject p : rows) {
-                Tags tags = PROJECT_REQUESTS.key(String.valueOf(p.userId()), p.user() == null ? "" : p.user(),
+                Tags tags = PROJECT_REQUESTS.key(String.valueOf(p.userId()),
+                        QueryAuditRepository.shownUser(p.user(), p.userId()),
                         p.projectKey()).micrometerTags();
                 requestRows.add(MultiGauge.Row.of(tags, p.requests()));
                 lastSeenRows.add(MultiGauge.Row.of(tags, p.lastSeen() == null ? 0 : p.lastSeen().getEpochSecond()));
