@@ -23,10 +23,12 @@ import ro.alacrity.kina.cache.CacheStatus;
  * @param reason      null when found in stock or failed, else {@value #OUT_OF_STOCK} or {@value #NOT_FOUND}
  * @param identity    for {@value #OUT_OF_STOCK}: the listed part (distributor part number, manufacturer, mpn,
  *                    description; no stock, no prices), else null (omitted)
+ * @param project     the request's {@code project} as recorded in the audit log (DESIGN.md 3.9), null (omitted) when
+ *                    none was given
  * @param part        the part (prices trimmed to the 3 smallest brackets; stock 0 for {@value #OUT_OF_STOCK}), null
  *                    when not found
  */
-@JsonPropertyOrder({"found", "distributor", "part_number", "cache", "error", "reason", "identity", "part"})
+@JsonPropertyOrder({"project", "found", "distributor", "part_number", "cache", "error", "reason", "identity", "part"})
 public record PartLookupResponse(
         @JsonProperty("found") boolean found,
         @JsonProperty("distributor") Distributor distributor,
@@ -35,8 +37,20 @@ public record PartLookupResponse(
         @JsonProperty("error") String error,
         @JsonProperty("reason") String reason,
         @JsonProperty("identity") @JsonInclude(JsonInclude.Include.NON_NULL) Identity identity,
-        @JsonProperty("part") PartResponse part
+        @JsonProperty("part") PartResponse part,
+        @JsonProperty("project") @JsonInclude(JsonInclude.Include.NON_NULL) String project
 ) {
+
+    /** Without a project. */
+    public PartLookupResponse(boolean found, Distributor distributor, String partNumber, CacheStatus cache,
+                              String error, String reason, Identity identity, PartResponse part) {
+        this(found, distributor, partNumber, cache, error, reason, identity, part, null);
+    }
+
+    /** This response with {@code project} set (null leaves it out). */
+    public PartLookupResponse withProject(String project) {
+        return new PartLookupResponse(found, distributor, partNumber, cache, error, reason, identity, part, project);
+    }
 
     public static final String OUT_OF_STOCK = "out_of_stock";
     public static final String NOT_FOUND = "not_found";

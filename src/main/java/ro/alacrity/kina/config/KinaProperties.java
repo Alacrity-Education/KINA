@@ -28,18 +28,26 @@ public record KinaProperties(
         @DefaultValue Ranking ranking,
         @DefaultValue Distributors distributors,
         @DefaultValue Jlcpcb jlcpcb,
-        @DefaultValue Metrics metrics
+        @DefaultValue Metrics metrics,
+        @DefaultValue Audit audit
 ) {
 
     @ConstructorBinding
     public KinaProperties {
         metrics = metrics == null ? new Metrics(Duration.ofSeconds(30), null) : metrics;
+        audit = audit == null ? new Audit(true, false, null) : audit;
+    }
+
+    /** Without {@code audit} (tests that build the tree by hand): the defaults. */
+    public KinaProperties(String publicBaseUrl, Security security, Tokens tokens, OAuth oauth, Cache cache,
+                          Search search, Ranking ranking, Distributors distributors, Jlcpcb jlcpcb, Metrics metrics) {
+        this(publicBaseUrl, security, tokens, oauth, cache, search, ranking, distributors, jlcpcb, metrics, null);
     }
 
     /** Without {@code metrics} (tests that build the tree by hand): the defaults. */
     public KinaProperties(String publicBaseUrl, Security security, Tokens tokens, OAuth oauth, Cache cache,
                           Search search, Ranking ranking, Distributors distributors, Jlcpcb jlcpcb) {
-        this(publicBaseUrl, security, tokens, oauth, cache, search, ranking, distributors, jlcpcb, null);
+        this(publicBaseUrl, security, tokens, oauth, cache, search, ranking, distributors, jlcpcb, null, null);
     }
 
     /** {@code kina.public-base-url} if non-blank. */
@@ -293,6 +301,40 @@ public record KinaProperties(
 
         public Metrics {
             backfill = backfill == null ? new Backfill(null, true, 2000) : backfill;
+        }
+    }
+
+    /**
+     * {@code kina.audit.*} (DESIGN.md 3.9 "Audit log").
+     *
+     * @param enabled        false: nothing is written to {@code query_audit} or {@code user_projects}
+     * @param requireProject true: a search or lookup without a {@code project} is refused (MCP tool error, REST 400,
+     *                       a form message on the web)
+     * @param retention      how long {@code query_audit} rows are kept; empty or {@code forever} (the default): forever.
+     *                       {@code user_projects} is never purged
+     */
+    public record Audit(@DefaultValue("true") boolean enabled, @DefaultValue("false") boolean requireProject,
+                        String retention) {
+
+        public Audit {
+            period(retention);   // a malformed retention fails startup
+        }
+
+        /** The retention as a duration, empty for {@code forever}. */
+        public Optional<Duration> retentionPeriod() {
+            return period(retention);
+        }
+
+        private static Optional<Duration> period(String retention) {
+            if (retention == null || retention.isBlank() || retention.strip().equalsIgnoreCase("forever")) {
+                return Optional.empty();
+            }
+            Duration d = DurationStyle.detectAndParse(retention.strip());
+            if (d.isNegative() || d.isZero()) {
+                throw new IllegalArgumentException("kina.audit.retention must be positive or forever, not "
+                        + retention);
+            }
+            return Optional.of(d);
         }
     }
 

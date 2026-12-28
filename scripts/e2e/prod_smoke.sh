@@ -28,7 +28,7 @@ trap cleanup EXIT
 cleanup
 
 docker run -d --name "$NAME" --network "$NETWORK" -p "127.0.0.1:${PORT}:8080" -p "127.0.0.1:${METRICS_PORT}:9090" \
-  -e KINA_MODE=prod \
+  -e KINA_MODE=prod -e KINA_AUDIT_REQUIRE_PROJECT=true \
   -e OIDC_ISSUER_URI="$ISSUER" -e OIDC_CLIENT_ID=dummy -e OIDC_CLIENT_SECRET=dummy \
   -e SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/kina \
   -e SPRING_DATASOURCE_USERNAME=kina -e SPRING_DATASOURCE_PASSWORD=kina \

@@ -150,6 +150,16 @@ The field index (`part_index`) is written with every TME and Mouser cache write 
 
 With `KINA_JLCPCB_FIELD_INDEX_ENABLED=true` KINA builds a typed table of the in-stock JLCPCB rows in `<data-dir>/parts-fts5.index.db`, next to the main file (which is never written to). On the full file it holds about 724 000 rows, is about 402 MB, and is built in the background in about a minute (52 s to extract and insert, 3 s for indexes, 6 s to warm the page cache, with 16 threads). It is built on the first start when the file is adopted, and before every refresh of the file: the new main file and its sidecar are swapped in together. A sidecar that is missing, from an older extractor, or built from another main file is not used: LCSC answers with the text search as before, and `jlcpcb.field_index.available` is `false` until the build is done. A build that fails is logged and `last_error` says why.
 
+### Audit log
+
+Every search and part lookup is recorded with the user and the project name. See [OPERATIONS.md](OPERATIONS.md#audit-log).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KINA_AUDIT_ENABLED` | `true` | `false`: nothing is written to `query_audit` or `user_projects`. |
+| `KINA_AUDIT_REQUIRE_PROJECT` | `false` | `true`: searches and lookups without a `project` are refused (MCP tool error, REST 400, a message on the web). Recommended in production. |
+| `KINA_AUDIT_RETENTION` | `forever` | How long `query_audit` rows are kept: `forever` or a duration such as `365d`. `user_projects` is kept forever. A malformed value stops the startup. |
+
 ### Runtime
 
 | Variable | Default | Meaning |

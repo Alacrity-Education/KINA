@@ -2,11 +2,17 @@ package ro.alacrity.kina.mcp;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
+import io.modelcontextprotocol.common.McpTransportContext;
 import org.springframework.ai.mcp.annotation.McpTool;
 import org.springframework.ai.mcp.annotation.McpToolParam;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import ro.alacrity.kina.audit.AuditCaller;
+import ro.alacrity.kina.audit.AuditChannel;
+import ro.alacrity.kina.audit.AuditOperation;
+import ro.alacrity.kina.audit.McpAuditContext;
+import ro.alacrity.kina.audit.QueryAuditService;
 import ro.alacrity.kina.distributor.DistributorException;
 import ro.alacrity.kina.domain.BatchSearchRequest;
 import ro.alacrity.kina.domain.BatchSearchResponse;
@@ -101,6 +107,11 @@ public class KinaMcpTools {
             "full" (default here): every attribute, canonical and raw, photo_url and extra fields. "compact": the \
             canonical attributes only.""";
 
+    static final String PROJECT_PARAM = """
+            Name of the project the parts are for, e.g. the KiCad project or repository name (1-100 characters). \
+            Pass it on every call; it is recorded in KINA's audit log with your user and does not change the \
+            results. A server can require it.""";
+
     static final String BYPASS_CACHE_PARAM = """
             Default false. true queries the distributors live for fresh stock and prices. Mouser has a small daily \
             quota, so use it only when fresh data matters. No effect on LCSC.""";
@@ -110,6 +121,7 @@ public class KinaMcpTools {
     @Autowired private PartLookupService lookupService;
     @Autowired private DistributorStatusService statusService;
     @Autowired private KinaMetrics metrics = KinaMetrics.NOOP;
+    @Autowired private QueryAuditService audit;
 
     @McpTool(name = "ping", description = "Health check. Returns {\"status\":\"ok\",\"version\":...} when the KINA MCP server is reachable.",
             annotations = @McpTool.McpAnnotations(title = "Check the KINA server", readOnlyHint = true,
@@ -128,10 +140,23 @@ public class KinaMcpTools {
             @McpToolParam(description = BYPASS_CACHE_PARAM, required = false) Boolean bypass_cache,
             @McpToolParam(description = QUANTITY_PARAM, required = false) Integer quantity,
             @McpToolParam(description = DETAIL_PARAM, required = false) String detail,
-            @McpToolParam(description = ALLOW_BELOW_SPEC_PARAM, required = false) Boolean allow_below_spec) {
-        return metrics.toolCall("search_parts", () -> searchService.search(SearchRequest.of(query, max_results,
-                parseDistributors(distributors), bypass_cache, quantity(quantity), ResponseDetail.parse(detail),
-                allow_below_spec)));
+            @McpToolParam(description = ALLOW_BELOW_SPEC_PARAM, required = false) Boolean allow_below_spec,
+            @McpToolParam(description = PROJECT_PARAM, required = false) String project,
+            McpTransportContext context) {
+        return metrics.toolCall("search_parts", () -> {
+            AuditCaller caller = McpAuditContext.caller(context);
+            QueryAuditService.Asked asked;
+            SearchRequest request;
+            try {
+                asked = new QueryAuditService.Asked(caller, AuditChannel.MCP, audit.project(project));
+                request = SearchRequest.of(query, max_results, parseDistributors(distributors), bypass_cache,
+                        quantity(quantity), ResponseDetail.parse(detail), allow_below_spec);
+            } catch (IllegalArgumentException e) {
+                audit.rejected(caller, AuditChannel.MCP, AuditOperation.SEARCH, query, e);
+                throw e;
+            }
+            return audit.search(asked, request, () -> searchService.search(request));
+        });
     }
 
     @McpTool(name = "search_parts_batch", description = BATCH_DESCRIPTION,
@@ -144,13 +169,26 @@ public class KinaMcpTools {
             @McpToolParam(description = DISTRIBUTORS_PARAM, required = false) List<String> distributors,
             @McpToolParam(description = BYPASS_CACHE_PARAM, required = false) Boolean bypass_cache,
             @McpToolParam(description = DETAIL_PARAM, required = false) String detail,
-            @McpToolParam(description = ALLOW_BELOW_SPEC_PARAM, required = false) Boolean allow_below_spec) {
-        return metrics.toolCall("search_parts_batch", () -> searchBatch(queries, distributors, bypass_cache, detail,
-                allow_below_spec));
+            @McpToolParam(description = ALLOW_BELOW_SPEC_PARAM, required = false) Boolean allow_below_spec,
+            @McpToolParam(description = PROJECT_PARAM, required = false) String project,
+            McpTransportContext context) {
+        return metrics.toolCall("search_parts_batch", () -> {
+            AuditCaller caller = McpAuditContext.caller(context);
+            QueryAuditService.Asked asked;
+            BatchSearchRequest request;
+            try {
+                asked = new QueryAuditService.Asked(caller, AuditChannel.MCP, audit.project(project));
+                request = batchRequest(queries, distributors, bypass_cache, detail, allow_below_spec);
+            } catch (IllegalArgumentException e) {
+                audit.rejected(caller, AuditChannel.MCP, AuditOperation.BATCH, firstQuery(queries), e);
+                throw e;
+            }
+            return audit.batch(asked, request, () -> searchService.searchBatch(request));
+        });
     }
 
-    private BatchSearchResponse searchBatch(List<BatchQuery> queries, List<String> distributors, Boolean bypass_cache,
-                                            String detail, Boolean allow_below_spec) {
+    private static BatchSearchRequest batchRequest(List<BatchQuery> queries, List<String> distributors,
+                                                   Boolean bypass_cache, String detail, Boolean allow_below_spec) {
         if (queries == null || queries.isEmpty()) {
             throw new IllegalArgumentException("queries must contain 1-" + BatchSearchRequest.MAX_QUERIES
                     + " entries");
@@ -159,8 +197,12 @@ public class KinaMcpTools {
                 .map(q -> SearchRequest.of(q == null ? null : q.query(), q == null ? null : q.maxResults(), null,
                         null, q == null ? null : quantity(q.quantity()), null))
                 .toList();
-        return searchService.searchBatch(BatchSearchRequest.of(requests, parseDistributors(distributors),
-                bypass_cache, ResponseDetail.parse(detail), allow_below_spec));
+        return BatchSearchRequest.of(requests, parseDistributors(distributors), bypass_cache,
+                ResponseDetail.parse(detail), allow_below_spec);
+    }
+
+    private static String firstQuery(List<BatchQuery> queries) {
+        return queries == null || queries.isEmpty() || queries.getFirst() == null ? "" : queries.getFirst().query();
     }
 
     @McpTool(name = "get_part", description = """
@@ -180,17 +222,33 @@ public class KinaMcpTools {
             String part_number,
             @McpToolParam(description = BYPASS_CACHE_PARAM, required = false) Boolean bypass_cache,
             @McpToolParam(description = QUANTITY_PARAM, required = false) Integer quantity,
-            @McpToolParam(description = GET_PART_DETAIL_PARAM, required = false) String detail) {
-        return metrics.toolCall("get_part", () -> lookup(distributor, part_number, bypass_cache, quantity, detail));
+            @McpToolParam(description = GET_PART_DETAIL_PARAM, required = false) String detail,
+            @McpToolParam(description = PROJECT_PARAM, required = false) String project,
+            McpTransportContext context) {
+        return metrics.toolCall("get_part", () -> {
+            AuditCaller caller = McpAuditContext.caller(context);
+            QueryAuditService.Asked asked;
+            Distributor d;
+            ResponseDetail level;
+            try {
+                asked = new QueryAuditService.Asked(caller, AuditChannel.MCP, audit.project(project));
+                d = Distributor.parse(distributor);
+                level = ResponseDetail.parse(detail, ResponseDetail.FULL);
+            } catch (IllegalArgumentException e) {
+                audit.rejected(caller, AuditChannel.MCP, AuditOperation.LOOKUP, part_number, e);
+                throw e;
+            }
+            int pieces = quantity(quantity) == null ? 1 : quantity(quantity);
+            boolean bypass = bypass_cache != null && bypass_cache;
+            return audit.lookup(asked, d, part_number, pieces, level.jsonValue(), bypass,
+                    () -> lookup(d, part_number, bypass, pieces, level));
+        });
     }
 
-    private PartLookupResponse lookup(String distributor, String part_number, Boolean bypass_cache, Integer quantity,
-                                      String detail) {
-        Distributor d = Distributor.parse(distributor);
+    private PartLookupResponse lookup(Distributor d, String part_number, boolean bypass_cache, int quantity,
+                                      ResponseDetail detail) {
         try {
-            return lookupService.lookup(d, part_number, bypass_cache != null && bypass_cache,
-                    quantity(quantity) == null ? 1 : quantity(quantity),
-                    ResponseDetail.parse(detail, ResponseDetail.FULL));
+            return lookupService.lookup(d, part_number, bypass_cache, quantity, detail);
         } catch (DistributorException e) {
             return PartLookupResponse.notFound(d, part_number == null ? null : part_number.strip(), null,
                     e.errorCode());

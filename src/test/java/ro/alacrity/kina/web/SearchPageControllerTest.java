@@ -1,7 +1,9 @@
 package ro.alacrity.kina.web;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -48,6 +50,14 @@ class SearchPageControllerTest {
     @MockitoBean
     PartSearchService searchService;
 
+    @Autowired
+    JdbcClient jdbc;
+
+    @BeforeEach
+    void emptyTheAuditLog() {
+        jdbc.sql("DELETE FROM query_audit").update();
+    }
+
     static Part part(String description, String productUrl) {
         return new Part(Distributor.TME, "RC0603FR-0710KL", "YAGEO", "RC0603FR-0710KL", description,
                 "Resistors", "0603", 12_345, 100, 100,
@@ -80,8 +90,10 @@ class SearchPageControllerTest {
         assertThat(response.getStatus()).isEqualTo(200);
         assertThat(response.getContentAsString())
                 .contains("name=\"max_results\"", "name=\"quantity\"", "name=\"detail\"", "name=\"bypass_cache\"",
-                        "name=\"allow_below_spec\"", "value=\"LCSC\"", "value=\"TME\"", "value=\"MOUSER\"")
-                .doesNotContain("part-row");
+                        "name=\"allow_below_spec\"", "name=\"project\"",
+                        "value=\"LCSC\"", "value=\"TME\"", "value=\"MOUSER\"")
+                .doesNotContain("part-row")
+                .doesNotContainPattern("name=\"project\"[^>]*required");
         verify(searchService, never()).search(any());
     }
 
@@ -201,6 +213,33 @@ class SearchPageControllerTest {
         assertThat(quantity.getStatus()).isEqualTo(400);
         assertThat(quantity.getContentAsString()).contains("quantity must be a whole number");
         verify(searchService, never()).search(any());
+    }
+
+    @Test
+    void theProjectIsKeptInTheFormAndAudited() throws Exception {
+        when(searchService.search(any(), anyBoolean())).thenReturn(response("10k resistor",
+                part("Resistor 10k", "https://example.invalid/p")));
+
+        String page = mvc.perform(get("/").queryParam("q", "10k resistor").queryParam("project", "PSU 48V"))
+                .andReturn().getResponse().getContentAsString();
+
+        assertThat(page).containsPattern("name=\"project\"[^>]*value=\"PSU 48V\"");
+        assertThat(jdbc.sql("SELECT * FROM query_audit").query().singleRow())
+                .containsEntry("channel", "web").containsEntry("operation", "search").containsEntry("outcome", "ok")
+                .containsEntry("query", "10k resistor").containsEntry("project_key", "psu 48v")
+                .extractingByKey("user_id").isNotNull();
+    }
+
+    @Test
+    void anInvalidProjectRendersTheErrorAndIsRecordedAsRejected() throws Exception {
+        MockHttpServletResponse response = mvc.perform(get("/").queryParam("q", "10k")
+                .queryParam("project", "x".repeat(101))).andReturn().getResponse();
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThat(response.getContentAsString()).contains("project must be at most 100 characters");
+        assertThat(jdbc.sql("SELECT * FROM query_audit").query().singleRow())
+                .containsEntry("channel", "web").containsEntry("outcome", "rejected").containsEntry("project", null);
+        verify(searchService, never()).search(any(), anyBoolean());
     }
 
     @Test

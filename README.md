@@ -2,6 +2,11 @@
 
 An MCP server and REST API that lets Claude find electronic components that are in stock at LCSC, TME and Mouser.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/kina-smd-dark.png">
+  <img alt="Hand-drawn sketch of SMD parts: 0805 capacitor, SOT-23-6, 0603 resistor, SOIC-8, electrolytic capacitor and SOD-123 diode" src="docs/images/kina-smd-light.png">
+</picture>
+
 ![last commit](https://img.shields.io/github/last-commit/Alacrity-Education/KINA?style=flat-square) ![last release](https://img.shields.io/github/v/release/Alacrity-Education/KINA?style=flat-square) ![language](https://img.shields.io/github/languages/top/Alacrity-Education/KINA?style=flat-square) ![license](https://img.shields.io/github/license/Alacrity-Education/KINA?style=flat-square) ![status](https://img.shields.io/badge/status-working-green?style=flat-square) ![repo size](https://img.shields.io/github/repo-size/Alacrity-Education/KINA?style=flat-square)
 
 ## Introduction
@@ -87,6 +92,7 @@ A request goes through five stages. Only the first and the third are models of t
 - **Better ranking.** A deterministic parametric ranker is blended 50/50 by rank with a MiniLM cross-encoder (`ms-marco-MiniLM-L6-v2`) on ONNX Runtime. NDCG@10 is 0.913 blended against 0.898 deterministic on our labelled queries. If the model cannot score, you get the deterministic order and `ranking: "fallback"`. Search never fails because of the model.
 - **Small answers by default.** `detail: compact` returns identity, stock, prices, availability, links and key attributes. `full` adds photo, category and raw distributor attributes; it is the default for `get_part`.
 - **Field-based cache search.** The TME and Mouser cache is also searched by extracted fields (value, package, dielectric, ratings, connector, fan, LED and switch attributes), so a new request can be answered from parts cached for other searches, without a distributor call. Off by default; `shadow`, `augment` and `on` modes. Details in [Field-based search](#field-based-search).
+- **Audit log by project.** Searches and lookups can name their `project`. KINA records who asked what, for which project (never the parts or prices), and shows it on the Status tab and in Prometheus. The server can require the name. See [Audit log](docs/OPERATIONS.md#audit-log).
 - **API quota at a glance.** KINA counts its own requests to Mouser and TME in sliding 60 s and 24 h windows and shows them as `used/limit` on the Status tab, in `list_distributors` and in Prometheus (`kina_distributor_quota_*`).
 - **LCSC typed table (optional).** The in-stock JLCPCB rows can also be kept as a typed table in a sidecar file (about 402 MB, built in the background in about a minute). Requests with typed constraints are then answered by field instead of by text. Off by default.
 - **Fast on the second ask.** TME and Mouser search results are cached in PostgreSQL for 3 days; component data is kept, and stock and prices older than a day are refreshed before they are returned. A cold search takes about 6 s, a cached one about 60 ms, and ranking 40 candidates takes 130 to 300 ms.

@@ -8,6 +8,10 @@ import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.servlet.ModelAndView;
+import ro.alacrity.kina.audit.AuditCaller;
+import ro.alacrity.kina.audit.AuditChannel;
+import ro.alacrity.kina.audit.AuditOperation;
+import ro.alacrity.kina.audit.QueryAuditService;
 import ro.alacrity.kina.config.KinaProperties;
 import ro.alacrity.kina.distributor.DistributorRegistry;
 import ro.alacrity.kina.domain.Distributor;
@@ -28,7 +32,8 @@ import java.util.stream.IntStream;
  * The Search tab of the web UI (DESIGN.md section 6, "Web UI"), the default page: {@code GET /} and {@code /search}.
  * A plain GET form (bookmarkable, no CSRF); with {@code q} present it runs {@link PartSearchService#search}, the same
  * path the MCP tool and the REST API use, and renders the response. Distributor text is always escaped
- * ({@code th:text}); links are rendered only for http(s) URLs ({@link SearchView}).
+ * ({@code th:text}); links are rendered only for http(s) URLs ({@link SearchView}). A search is written to the audit
+ * log (DESIGN.md 3.9) with the {@code project} field; a refused form (blank {@code q} aside) is recorded as rejected.
  */
 @Controller
 @Slf4j
@@ -42,6 +47,7 @@ public class SearchPageController {
     @Autowired private PartSearchService searchService;
     @Autowired private PublicUrlResolver urls;
     @Autowired private KinaProperties properties;
+    @Autowired private QueryAuditService audit;
 
     /** One distributor checkbox of the form. */
     public record DistributorOption(String name, boolean configured, boolean checked) {
@@ -49,7 +55,7 @@ public class SearchPageController {
 
     /** The form values, as submitted or the defaults. */
     public record Form(String q, int maxResults, String detail, int quantity, boolean bypassCache,
-                       boolean allowBelowSpec) {
+                       boolean allowBelowSpec, String project) {
     }
 
     /** Thrown for a form value that cannot be used; its message is shown on the page. */
@@ -71,6 +77,7 @@ public class SearchPageController {
                                @RequestParam(name = "quantity", required = false) String quantity,
                                @RequestParam(name = "bypass_cache", required = false) String bypassCache,
                                @RequestParam(name = "allow_below_spec", required = false) String allowBelowSpec,
+                               @RequestParam(name = "project", required = false) String project,
                                Authentication authentication) {
         ModelAndView view = WebTabs.view("search", WebTabs.SEARCH, WebTabs.user(authentication));
         view.addObject("mcpUrl", urls.mcpUrl());
@@ -80,8 +87,12 @@ public class SearchPageController {
         Set<Distributor> configured = registry.configured();
         int defaultMax = properties.search().defaultMaxResults();
         Form form = new Form(q, intOr(maxResults, defaultMax), "full".equalsIgnoreCase(detail) ? "full" : "compact",
-                intOr(quantity, 1), flag(bypassCache), flag(allowBelowSpec));
+                intOr(quantity, 1), flag(bypassCache), flag(allowBelowSpec),
+                project);
         view.addObject("form", form);
+        view.addObject("projectRequired", audit.projectRequired());
+        AuditCaller caller = AuditCaller.of(authentication);
+        boolean running = false;
         Set<Distributor> checked = configured;
         try {
             checked = distributors(distributors, configured);
@@ -89,13 +100,20 @@ public class SearchPageController {
                 return view;
             }
             SearchRequest request = request(form, maxResults, quantity, detail, checked);
+            QueryAuditService.Asked asked =
+                    new QueryAuditService.Asked(caller, AuditChannel.WEB, audit.project(project));
+            running = true;
             long started = System.nanoTime();
-            SearchResponse response = searchService.search(request, true);
+            SearchResponse response = audit.search(asked, request, () -> searchService.search(request, true));
             view.addObject("result", response);
             view.addObject("elapsedMs", (System.nanoTime() - started) / 1_000_000);
             view.addObject("parsedItems", SearchView.parsedItems(response.parsed()));
             view.addObject("sections", response.distributors().stream().map(SearchView::section).toList());
         } catch (FormException | IllegalArgumentException e) {
+            // once the search runs, the audit service has recorded its failure itself
+            if (!running && q != null && !q.isBlank()) {
+                audit.rejected(caller, AuditChannel.WEB, AuditOperation.SEARCH, q, e);
+            }
             view.addObject("error", e.getMessage());
             view.setStatus(HttpStatus.BAD_REQUEST);
         } catch (RuntimeException e) {
