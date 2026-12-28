@@ -164,6 +164,64 @@
         <p class="muted" style="margin-top:12px">Metrics backfill, last completed run:
             <span id="backfill-last-run" th:text="${backfill.lastRun != null} ? ${backfill.lastRun} : 'never'">never</span>.</p>
     </div>
+    <div class="card" id="projects">
+        <h2>Projects</h2>
+        <p class="muted">Who searched for which project, from the audit log. Counted every 30 seconds.</p>
+        <p class="muted" th:if="${#lists.isEmpty(projectRows)}">No project has been recorded yet.</p>
+        <div class="table-wrap" th:unless="${#lists.isEmpty(projectRows)}">
+            <table id="projects-table">
+                <thead>
+                <tr><th>User</th><th>Project</th><th class="num">Requests</th><th>First seen</th><th>Last seen</th></tr>
+                </thead>
+                <tbody>
+                <tr th:each="p : ${projectRows}">
+                    <td th:text="${p.user}">Development Admin</td>
+                    <td th:text="${p.project}">PSU-48V</td>
+                    <td class="num" th:text="${#numbers.formatInteger(p.requests, 1, 'COMMA')}">2</td>
+                    <td th:text="${p.firstSeen}">2026-10-01T10:00:00Z</td>
+                    <td th:text="${p.lastSeen}">2026-10-02T10:00:00Z</td>
+                </tr>
+                </tbody>
+            </table>
+        </div>
+        <p class="muted" style="margin-top:12px">Audited requests without a project:
+            <span id="without-project" th:text="${#numbers.formatInteger(withoutProject, 1, 'COMMA')}">0</span>.</p>
+    </div>
+
+    <div class="card" id="audit">
+        <h2>Recent requests</h2>
+        <p class="muted">The newest 50 audited searches and part lookups.</p>
+        <p th:if="${projectFilter != null or userFilter != null}">
+            <span th:if="${projectFilter != null}" th:text="'Project: ' + ${projectFilter} + '.'">Project: x.</span>
+            <span th:if="${userFilter != null}" th:text="'User: ' + ${userFilter} + '.'">User: x.</span>
+            <a th:href="@{/status}">Show all</a>
+        </p>
+        <p class="error" th:if="${recentRequests == null}">The audit log could not be read.</p>
+        <p class="muted" th:if="${recentRequests != null and #lists.isEmpty(recentRequests)}">No request to show.</p>
+        <div class="table-wrap" th:if="${recentRequests != null and not #lists.isEmpty(recentRequests)}">
+            <table id="audit-table">
+                <thead>
+                <tr><th>Time</th><th>User</th><th>Project</th><th>Channel</th><th>Operation</th><th>Query</th>
+                    <th>Distributor</th><th class="num">Returned</th><th>Outcome</th>
+                    <th class="num">Duration ms</th></tr>
+                </thead>
+                <tbody>
+                <tr th:each="r : ${recentRequests}">
+                    <td th:text="${r.at}">2026-10-01T10:00:00Z</td>
+                    <td th:text="${r.user}">Development Admin</td>
+                    <td th:text="${r.project}">PSU-48V</td>
+                    <td th:text="${r.channel}">mcp</td>
+                    <td th:text="${r.operation}">search</td>
+                    <td th:text="${r.query}">10k 0603</td>
+                    <td th:text="${r.distributor}">TME</td>
+                    <td class="num" th:text="${r.returned}">10</td>
+                    <td th:text="${r.outcome}">ok</td>
+                    <td class="num" th:text="${r.durationMs}">120</td>
+                </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
     <p class="muted">As of <span th:text="${now}">now</span>. Reload the page to refresh.</p>
 </main>
 <footer th:replace="~{fragments :: pageFooter}"></footer>

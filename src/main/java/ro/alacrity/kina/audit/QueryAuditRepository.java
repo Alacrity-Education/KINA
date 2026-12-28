@@ -96,23 +96,37 @@ public class QueryAuditRepository {
     }
 
     /** One recent audited request, for the Status tab. */
-    public record RecentRequest(Instant at, String user, String project, String channel, String operation,
+    public record RecentRequest(Instant at, UUID userId, String user, String project, String channel, String operation,
                                 String query, String distributor, String outcome, Integer durationMs,
                                 Integer returned) {
     }
 
     /** The newest {@code limit} audited requests, newest first. */
     public List<RecentRequest> recent(int limit) {
+        return recent(limit, null, null);
+    }
+
+    /**
+     * The newest {@code limit} audited requests, newest first. {@code projectKey} (lower case) and {@code user} (the
+     * name as {@link RecentRequest#user()} shows it) filter by exact match; null means no filter.
+     */
+    public List<RecentRequest> recent(int limit, String projectKey, String user) {
         return jdbc.sql("""
-                        SELECT a.occurred_at, COALESCE(NULLIF(u.display_name, ''), u.subject, a.user_id::text) AS user_name,
+                        SELECT a.occurred_at, a.user_id, COALESCE(NULLIF(u.display_name, ''), u.subject, a.user_id::text) AS user_name,
                                a.project, a.channel, a.operation, a.query, a.distributor, a.outcome, a.duration_ms,
                                (SELECT sum((v ->> 'returned')::int) FROM jsonb_each(a.results) AS r(k, v)
                                  WHERE jsonb_typeof(v -> 'returned') = 'number') AS returned
                           FROM query_audit a LEFT JOIN users u ON u.id = a.user_id
+                         WHERE (CAST(:project AS text) IS NULL OR a.project_key = :project)
+                           AND (CAST(:user AS text) IS NULL
+                                OR COALESCE(NULLIF(u.display_name, ''), u.subject, a.user_id::text) = :user)
                          ORDER BY a.occurred_at DESC, a.id DESC
-                         LIMIT ?""")
-                .param(limit)
-                .query((rs, n) -> new RecentRequest(instant(rs.getTimestamp("occurred_at")), rs.getString("user_name"),
+                         LIMIT :limit""")
+                .param("project", projectKey)
+                .param("user", user)
+                .param("limit", limit)
+                .query((rs, n) -> new RecentRequest(instant(rs.getTimestamp("occurred_at")),
+                        rs.getObject("user_id", UUID.class), rs.getString("user_name"),
                         rs.getString("project"), rs.getString("channel"), rs.getString("operation"),
                         rs.getString("query"), rs.getString("distributor"), rs.getString("outcome"),
                         (Integer) rs.getObject("duration_ms"), rs.getObject("returned") == null ? null
