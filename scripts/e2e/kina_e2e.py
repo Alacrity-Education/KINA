@@ -37,6 +37,9 @@ import urllib.parse
 import urllib.request
 
 MCP_ACCEPT = "application/json, text/event-stream"
+# every search and lookup names its project (audit log, DESIGN.md 3.9); production requires it
+PROJECT = "KINA e2e"
+PROJECT_TOOLS = ("search_parts", "search_parts_batch", "get_part")
 SEARCH_QUERY = "10uF X7R 0805"
 BATCH_QUERIES = [{"query": "10uF X7R 0805", "max_results": 3}, {"query": "100nF 50V X7R 0603", "max_results": 3}]
 REST_QUERY = "4.7k 1% 0603 resistor"
@@ -110,6 +113,8 @@ class Client:
     def request(self, method: str, path: str, *, headers: dict | None = None, form: dict | None = None,
                 body: dict | list | None = None, timeout: float = 120) -> Response:
         url = path if path.startswith("http") else self.base + path
+        if path.startswith("/api/v1/parts") and "project=" not in path:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode({"project": PROJECT})
         data = None
         hdrs = dict(headers or {})
         if form is not None:
@@ -186,7 +191,10 @@ class Mcp:
         return resp, parse_mcp(resp)
 
     def tool(self, name: str, arguments: dict | None = None) -> tuple[Response, dict]:
-        resp, msg = self.call("tools/call", {"name": name, "arguments": arguments or {}})
+        arguments = dict(arguments or {})
+        if name in PROJECT_TOOLS:
+            arguments.setdefault("project", PROJECT)
+        resp, msg = self.call("tools/call", {"name": name, "arguments": arguments})
         result = msg.get("result") or {}
         if result.get("isError"):
             raise AssertionError(f"tool {name} returned an error: {json.dumps(result)[:300]}")
@@ -425,6 +433,8 @@ def suite_mcp(base: str, token: str, rec: Recorder):
               f"ranking {s1['ranking']}, " + ", ".join(f"{k}={v['cache']}/{v['returned']}of{v['fetched']}"
                                                        f"(total {v['total_results']}){' ERR ' + v['error'] if v['error'] else ''}"
                                                        for k, v in s1["distributors"].items()), resp.millis)
+    rec.check("mcp: search_parts echoes the project of the audit log", first.get("project") == PROJECT,
+              f"project {first.get('project')!r}")
     problems = shape_problems(first)
     rec.check("mcp: response fields and counts (query_understood, currencies, excluded_below_spec, "
               "query_terms_dropped, constraints_relaxed, stock_as_of; returned <= fetched - exclusions)",
@@ -947,6 +957,12 @@ def suite_metrics(base: str, metrics_base: str, token: str, rec: Recorder):
     rec.check("metrics: /actuator/health on the management port is public and UP", resp.status == 200
               and resp.json().get("status") == "UP", resp.text[:60], resp.millis)
     resp = management.get("/actuator/prometheus")
+    # the project gauges are recomputed every kina.metrics.save-interval (30 s): wait for the e2e project to appear
+    for _ in range(20):
+        if resp.status != 200 or 'project="kina e2e"' in resp.text:
+            break
+        time.sleep(2)
+        resp = management.get("/actuator/prometheus")
     text = resp.text if resp.status == 200 else ""
     rec.check("metrics: /actuator/prometheus answers without credentials", resp.status == 200
               and resp.header("Content-Type").startswith("text/plain"), f"status {resp.status}", resp.millis)
@@ -954,7 +970,10 @@ def suite_metrics(base: str, metrics_base: str, token: str, rec: Recorder):
                 "kina_tool_calls_total{tool=\"search_parts\"}",
                 "kina_distributor_calls_total{", "kina_cache_parts{distributor=\"TME\",type=",
                 "kina_cache_parts_fresh{", "kina_cache_parts_stale{", "kina_cache_searches{", "kina_users_known",
-                "kina_tokens_active", "kina_jlcpcb_database_parts", "kina_search_duration_seconds_count"]
+                "kina_tokens_active", "kina_jlcpcb_database_parts", "kina_search_duration_seconds_count",
+                "kina_audit_records_total{channel=\"mcp\"}", "kina_projects ", "kina_project_requests{",
+                "project=\"kina e2e\"", "kina_project_users{project=\"kina e2e\"}",
+                "kina_audit_requests_without_project"]
     missing = [name for name in expected if name not in text]
     rec.check("metrics: the kina_ series are exported", not missing, f"missing {missing}" if missing else
               f"{sum(1 for line in text.splitlines() if line.startswith('kina_'))} kina_ samples")
