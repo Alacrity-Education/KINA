@@ -21,6 +21,7 @@ import ro.alacrity.kina.domain.PriceBreak;
 import ro.alacrity.kina.metrics.KinaMetrics;
 import ro.alacrity.kina.metrics.Metric;
 import ro.alacrity.kina.metrics.MetricsStore;
+import ro.alacrity.kina.security.AccessTokenService;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -60,6 +62,9 @@ class McpToolsIntegrationTest {
 
     @Autowired
     KinaMetrics metrics;
+
+    @Autowired
+    AccessTokenService tokens;
 
     final JsonMapper json = JsonMapper.builder().build();
 
@@ -116,7 +121,17 @@ class McpToolsIntegrationTest {
     }
 
     JsonNode call(String tool, String arguments) {
+        return call(null, tool, arguments);
+    }
+
+    /** Calls a tool, with {@code bearer} as the access token unless null (then as the development admin). */
+    JsonNode call(String bearer, String tool, String arguments) {
         String body = client.post().uri("/mcp")
+                .headers(h -> {
+                    if (bearer != null) {
+                        h.setBearerAuth(bearer);
+                    }
+                })
                 .contentType(MediaType.APPLICATION_JSON)
                 .accept(MediaType.APPLICATION_JSON, MediaType.TEXT_EVENT_STREAM)
                 .body("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"" + tool
@@ -363,6 +378,114 @@ class McpToolsIntegrationTest {
                         "Field reference: docs/API.md")
                 .hasSizeLessThan(900);
         assertThat(tool(tools, "ping").path("annotations").path("title").asString()).isNotBlank();
+    }
+
+    @Test
+    void theAuditedToolsListProjectAsOptionalAndHideTheTransportContext() {
+        String body = client.post().uri("/mcp")
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.APPLICATION_JSON, MediaType.TEXT_EVENT_STREAM)
+                .body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+                .exchange()
+                .expectStatus().isOk()
+                .returnResult(String.class)
+                .getResponseBody();
+        JsonNode tools = json.readTree(body).path("result").path("tools");
+
+        for (String name : List.of("search_parts", "search_parts_batch", "get_part")) {
+            JsonNode schema = tool(tools, name).path("inputSchema");
+            JsonNode properties = schema.path("properties");
+            assertThat(properties.path("project").path("description").asString()).as(name)
+                    .contains("Name of the project the parts are for", "audit log", "does not change the results");
+            assertThat(properties.path("project").path("type").asString()).as(name).isEqualTo("string");
+            assertThat(schema.path("required").toString()).as(name).doesNotContain("project");
+            assertThat(properties.has("context")).as(name).isFalse();
+            assertThat(schema.toString()).as(name).doesNotContainIgnoringCase("transportContext");
+        }
+        assertThat(tool(tools, "search_parts").path("description").asString())
+                .hasSizeLessThan(2700);
+    }
+
+    private UUID devAdmin() {
+        return jdbc.sql("SELECT id FROM users WHERE issuer = 'dev' AND subject = 'admin'").query(UUID.class).single();
+    }
+
+    private List<Map<String, Object>> auditRows(String projectKey) {
+        return jdbc.sql("SELECT * FROM query_audit WHERE project_key = ? ORDER BY id").param(projectKey)
+                .query().listOfRows();
+    }
+
+    /** The key check of the caller: the stateless server runs tools on a worker thread (McpAuditContext). */
+    @Test
+    void aSearchEchoesTheProjectAndIsAuditedWithTheCaller() {
+        String arguments = "{\"query\":\"100nF X7R 0805 audited\",\"distributors\":[\"mouser\"],"
+                + "\"project\":\"  PSU-48V   rev B \"}";
+
+        JsonNode response = call("search_parts", arguments);
+
+        assertThat(response.path("project").asString()).isEqualTo("PSU-48V rev B");
+        assertThat(auditRows("psu-48v rev b")).singleElement().satisfies(row -> {
+            assertThat(row).containsEntry("channel", "mcp").containsEntry("operation", "search")
+                    .containsEntry("project", "PSU-48V rev B").containsEntry("outcome", "ok")
+                    .containsEntry("query", "100nF X7R 0805 audited").containsEntry("user_id", devAdmin());
+            assertThat(row.get("token_id")).isNull();
+            assertThat(row.get("client_id")).isNull();
+            assertThat(json.readTree(row.get("results").toString()).path("MOUSER").path("returned").isNumber())
+                    .isTrue();
+        });
+
+        call("search_parts", arguments);
+        assertThat(jdbc.sql("SELECT requests FROM user_projects WHERE user_id = ? AND project_key = 'psu-48v rev b'")
+                .param(devAdmin()).query(Long.class).single()).isEqualTo(2);
+    }
+
+    @Test
+    void aBearerCallIsAuditedWithTheTokensUserTokenAndClient() {
+        UUID user = UUID.randomUUID();
+        jdbc.sql("INSERT INTO users (id, issuer, subject, display_name) VALUES (?, 'test', 'auditee', 'Auditee')")
+                .param(user).update();
+        AccessTokenService.IssuedToken issued = tokens.create(user, "audit test", "mcp", "audit-client");
+
+        call(issued.plaintext(), "search_parts",
+                "{\"query\":\"100nF 0805 bearer\",\"distributors\":[\"mouser\"],\"project\":\"Bearer board\"}");
+
+        assertThat(auditRows("bearer board")).singleElement().satisfies(row -> assertThat(row)
+                .containsEntry("user_id", user).containsEntry("token_id", issued.token().id())
+                .containsEntry("client_id", "audit-client").containsEntry("channel", "mcp"));
+    }
+
+    @Test
+    void aBatchWritesOneRowPerQueryAndGetPartALookupRow() {
+        JsonNode batch = call("search_parts_batch",
+                "{\"queries\":[{\"query\":\"100nF 0805 one\"},{\"query\":\"100nF 0805 two\"}],"
+                        + "\"distributors\":[\"mouser\"],\"project\":\"Batch board\"}");
+        JsonNode lookup = call("get_part", "{\"distributor\":\"mouser\",\"part_number\":\"603-CC0805KRX7R1\","
+                + "\"project\":\"Lookup board\"}");
+
+        assertThat(batch.path("project").asString()).isEqualTo("Batch board");
+        assertThat(batch.path("results").get(1).path("project").asString()).isEqualTo("Batch board");
+        List<Map<String, Object>> rows = auditRows("batch board");
+        assertThat(rows).extracting(r -> r.get("query")).containsExactly("100nF 0805 one", "100nF 0805 two");
+        assertThat(rows).extracting(r -> r.get("operation")).containsOnly("batch");
+        assertThat(rows).extracting(r -> r.get("batch_id")).containsOnly(rows.getFirst().get("batch_id"))
+                .doesNotContainNull();
+        assertThat(rows).extracting(r -> r.get("user_id")).containsOnly(devAdmin());
+
+        assertThat(lookup.path("project").asString()).isEqualTo("Lookup board");
+        assertThat(auditRows("lookup board")).singleElement().satisfies(row -> assertThat(row)
+                .containsEntry("operation", "lookup").containsEntry("channel", "mcp")
+                .containsEntry("query", "603-CC0805KRX7R1").containsEntry("distributor", "MOUSER")
+                .containsEntry("user_id", devAdmin()));
+    }
+
+    @Test
+    void aSearchWithoutAProjectIsAuditedAndHasNoProjectField() {
+        JsonNode response = call("search_parts",
+                "{\"query\":\"100nF 0805 anonymous\",\"distributors\":[\"mouser\"]}");
+
+        assertThat(response.path("project").isMissingNode()).isTrue();
+        assertThat(jdbc.sql("SELECT count(*) FROM query_audit WHERE query = '100nF 0805 anonymous' "
+                + "AND project IS NULL").query(Long.class).single()).isEqualTo(1);
     }
 
     private static JsonNode tool(JsonNode tools, String name) {
