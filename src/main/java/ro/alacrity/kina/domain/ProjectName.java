@@ -33,7 +33,8 @@ public record ProjectName(String display, String key) {
         for (int i = 0; i < raw.length(); ) {
             int cp = raw.codePointAt(i);
             i += Character.charCount(cp);
-            if (Character.isWhitespace(cp) || Character.isSpaceChar(cp)) {
+            boolean control = Character.isISOControl(cp) && "\t\n\u000B\f\r".indexOf(cp) < 0;
+            if (!control && (Character.isWhitespace(cp) || Character.isSpaceChar(cp))) {
                 space = !out.isEmpty();
                 continue;
             }
