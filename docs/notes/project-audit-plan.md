@@ -1,6 +1,7 @@
 # Plan: project name on queries and a user+project audit trail
 
-Status: plan, not implemented. Written 2026-12-28 against `main` at `82c8c09` (v0.16.1).
+Status: Phase 1 implemented in v0.17.0; per user and project statistics shipped as Prometheus gauges and on the Status tab instead of an auditor role. The text below is the original plan; where it differs, DESIGN.md 3.9 is binding.
+Written 2026-12-28 against `main` at `82c8c09` (v0.16.1).
 Audience: the agent that implements it. Read `CLAUDE.md` first; every rule there applies.
 
 ## 1. Goal

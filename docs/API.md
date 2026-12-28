@@ -35,10 +35,27 @@ CORS is enabled (any origin, no credentials) for `/mcp`, `/.well-known/**`, `/oa
 
 ### Common types
 
+### Project name
+
+Every search and part lookup takes an optional `project`: the name of the project the parts are for, for example the
+KiCad project or repository name. KINA records it in its audit log together with the user. It never changes the results
+or the cache.
+
+- 1 to 100 characters. Leading and trailing space is removed and inner whitespace becomes one space. Control characters
+  are refused. A blank value counts as none. Grouping ignores case.
+- REST: the query parameter `project` on `GET /api/v1/parts/search`, `POST /api/v1/parts/search/batch` (in the URL, not
+  in the body) and the three lookup forms.
+- MCP: the argument `project` of `search_parts`, `search_parts_batch` (one for the whole call) and `get_part`.
+- The server can require it (`KINA_AUDIT_REQUIRE_PROJECT=true`). A request without it is then refused: REST 400
+  `urn:kina:problem:validation`, MCP tool error. The message starts with `project is required:`.
+- Search and MCP lookup responses echo it as a top-level `project`. The field is omitted when there is none. REST
+  lookup bodies (`PartResponse`) do not carry it.
+
 `SearchResponse`:
 
 | Field | Type | Meaning |
 |---|---|---|
+| `project` | string | The project of the request, see [Project name](#project-name). Omitted when none. |
 | `query` | string | The query as sent. |
 | `parsed` | object | What KINA understood: `family`, value fields such as `capacitance`, `resistance`, `inductance`, `impedance` (ferrite beads, with the test frequency: `"120ohm @100MHz"`), `voltage`, `current` (an inductor's rated current), `saturation_current`, `dcr` (a maximum), `power`, `temperature` (maximum operating temperature, `"105°C"`), `lifetime` (`"2000h"`) (display form, for example `"10uF"`), `tolerance` (`.1%` and `0.1%` both work), `dielectric`, `package`, `mounting`, `polarity` (`N-channel`, `P-channel`, `NPN`, `PNP`, `complementary`), `subtype` (`standard` for a rectifier or switching diode, `fixed` or `adjustable` for a regulator; a stated output voltage means `fixed`), `technology` (resistors, capacitors, inductors: `thin film`, `thick film`, `metal film`, `carbon film`, `metal oxide`, `wirewound`, `metal foil`, `metal strip`, `current sense`; `ceramic`, `tantalum`, `tantalum polymer`, `aluminium polymer`, `hybrid polymer`, `polymer`, `aluminium electrolytic`, `film`, `polypropylene`, `polyester`, `PPS`, `supercapacitor`; `multilayer`; MOSFETs, transistors and gate drivers: `GaN`, `SiC`, `silicon`), `elements` (`"4"` for `4 lines` or `4 elements`, `"array"` for `array` or `network` without a count; omitted for a single element), `form_factor` (`chassis` when the words say heatsink, chassis, bolt or screw mount, or aluminium housed; omitted otherwise), `part_numbers` (the part numbers the query names, as sent, for example `["uP1966E"]`; omitted when none, see [Part numbers in a query](#part-numbers-in-a-query)), `keywords`, for connectors `connector` (see [`parsed.connector`](#parsedconnector)), and for fans `fan_type` (`axial`, `radial`), `fan_supply` (`DC`, `AC`), `frame_size` (`"40x40x10mm"`, or `"120mm"` for width and length only), `bearing` (`ball`, `sleeve`, `fluid dynamic`, `rifle`, `magnetic`, `vapo`), `fan_features` (`["PWM", "tacho"]`) and the values `speed` (`"3000 rpm"`), `airflow` (`"68 m³/h (40 CFM)"`), `static_pressure` (`"24.5 Pa (2.5 mmH2O)"`) and `noise` (`"25 dBA"`) (see [Fans](#fans)), for LEDs `led` (`colour`, `lens`, `type`, `orientation`) and the values `wavelength` (`"625nm"`), `colour_temperature` (`"3000 K"`), `forward_voltage` (`"3.2V"`, the voltage of an LED request), `luminous_intensity` (`"200mcd"`), `luminous_flux` (`"20lm"`) and `viewing_angle` (`"120°"`) (see [LEDs](#leds)), for switches `switch` (`type`, `contacts`, `function`, `termination`, `size`, `hole_diameter`, `positions`, `illuminated`, `illumination_colour`, `orientation`, `voltage_supply`) and the values `force` (`"1.57 N (160 gf)"`), `life` (`"100000 cycles"`) and `ip_rating` (`"IP67"`) (see [Switches](#switches)). Absent values are omitted. Units are case-sensitive where the case matters: `m` is milli and `M` mega (`mhz` is still read as MHz), `2000h` is hours and `1H` henry. |
 | `query_understood` | boolean | False when KINA recognised no component type and no typed parameter (value, rating, tolerance, dielectric, package, mounting, technology, connector attribute, element count), for example `asdfqwerty zz9` or a bare part number. The parts were then found by keywords only: every `match` is null and every `exact_matches` is null, so "no parametric understanding" is not mistaken for "no matches". |
@@ -293,6 +310,7 @@ Search one query.
 | Parameter | Required | Meaning |
 |---|---|---|
 | `q` | yes | Query text. Must not be blank. |
+| `project` | no | Name of the project the parts are for. Required when the server says so. See [Project name](#project-name). |
 | `max_results` | no | Parts per distributor, 1 to 50. Default 10. Out of range gives 400. |
 | `distributors` | no | `LCSC`, `TME`, `MOUSER`. Repeat the parameter or separate with commas. Default: all configured distributors. |
 | `bypass_cache` | no | `true` skips the cache lookup; the cache is still refreshed. Default `false`. |
@@ -302,18 +320,18 @@ Search one query.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" \
-  "https://kina.example.com/api/v1/parts/search?q=10uF%20X7R%200805&max_results=5&distributors=LCSC,TME"
+  "https://kina.example.com/api/v1/parts/search?q=10uF%20X7R%200805&max_results=5&distributors=LCSC,TME&project=psu-48v"
 ```
 
 Returns a `SearchResponse` (see the example in the [README](../README.md#example)). With a rate-limited distributor the call can take up to 2 minutes plus ranking.
 
 ### `POST /api/v1/parts/search/batch`
 
-Search 1 to 20 queries. `distributors`, `bypass_cache`, `detail` and `allow_below_spec` apply to every query; `max_results` and `quantity` are per query (a query may also set its own `allow_below_spec`).
+Search 1 to 20 queries. The query parameter `project` names the project for the whole batch; it is not a body field. `distributors`, `bypass_cache`, `detail` and `allow_below_spec` apply to every query; `max_results` and `quantity` are per query (a query may also set its own `allow_below_spec`).
 
 ```bash
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  https://kina.example.com/api/v1/parts/search/batch -d '{
+  "https://kina.example.com/api/v1/parts/search/batch?project=psu-48v" -d '{
     "queries": [
       {"query": "10uF X7R 0805", "max_results": 5, "quantity": 100},
       {"query": "4k7 1% 0603 resistor"}
@@ -324,7 +342,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
   }'
 ```
 
-Response: `{"results": [SearchResponse, ...]}` in request order. Queries are fetched in parallel (4 at a time) and ranked one after another within a 60 s budget; queries reached after the budget is spent return `"ranking": "fallback"` with `"ranking_note": "batch ranking budget of 60s exhausted"`. All queries share one 2-minute deadline for rate-limit waits, so the whole call can take about 2 minutes plus ranking.
+Response: `{"project": "psu-48v", "results": [SearchResponse, ...]}` in request order. Each result carries `project` too. Queries are fetched in parallel (4 at a time) and ranked one after another within a 60 s budget; queries reached after the budget is spent return `"ranking": "fallback"` with `"ranking_note": "batch ranking budget of 60s exhausted"`. All queries share one 2-minute deadline for rate-limit waits, so the whole call can take about 2 minutes plus ranking.
 
 ### `GET /api/v1/parts/{distributor}/{partNumber}`
 
@@ -337,23 +355,24 @@ For a part number with `%` or `\`, use the query-parameter form below. It is the
 | `bypass_cache` | Query the distributor live. Default `false`. |
 | `quantity` | Pieces to order, for `ordered_quantity`, `unit_price_at_quantity` and `total_price`. Default 1. |
 | `detail` | `full` (default: every attribute the distributor gives, canonical and raw, plus `photo_url` and `extra`) or `compact` (canonical attributes only). |
+| `project` | Name of the project the part is for, recorded in the audit log. See [Project name](#project-name). |
 
 ```bash
-curl -s -H "Authorization: Bearer $TOKEN" https://kina.example.com/api/v1/parts/lcsc/C15850
+curl -s -H "Authorization: Bearer $TOKEN" "https://kina.example.com/api/v1/parts/lcsc/C15850?project=psu-48v"
 ```
 
 ### `GET /api/v1/parts/{distributor}?part_number=`
 
-The same lookup with the part number as a query parameter (`bypass_cache`, `quantity` and `detail` as above). Same response and errors as the path form. This is the documented form for part numbers with `%`, `\`, `/`, `+` or spaces: percent-encode the value, and write `+` as `%2B` (a `+` in a query string is a space).
+The same lookup with the part number as a query parameter (`bypass_cache`, `quantity`, `detail` and `project` as above). Same response and errors as the path form. This is the documented form for part numbers with `%`, `\`, `/`, `+` or spaces: percent-encode the value, and write `+` as `%2B` (a `+` in a query string is a space).
 
 ```bash
 curl -s -G -H "Authorization: Bearer $TOKEN" https://kina.example.com/api/v1/parts/tme \
-  --data-urlencode part_number=DTMSS-20/0.010/20V
+  --data-urlencode part_number=DTMSS-20/0.010/20V --data-urlencode project=psu-48v
 ```
 
 ### `GET /api/v1/parts/lookup?distributor=&part_number=`
 
-The same lookup with the distributor and the part number both as query parameters. It still exists and behaves as the form above.
+The same lookup with the distributor and the part number both as query parameters. It still exists and behaves as the form above, `project` included.
 
 ```bash
 curl -s -G -H "Authorization: Bearer $TOKEN" https://kina.example.com/api/v1/parts/lookup \
@@ -477,7 +496,7 @@ REST errors are RFC 9457 `application/problem+json`. They never contain stack tr
 
 | Status | `type` | When |
 |---|---|---|
-| 400 | `urn:kina:problem:validation` | Blank `q`, `max_results` out of range, bad batch body, malformed JSON. Body and parameter validation add `errors: [{"field": "...", "message": "..."}]`. |
+| 400 | `urn:kina:problem:validation` | Blank `q`, `max_results` out of range, bad batch body, malformed JSON, an invalid `project`, or a missing one when the server requires it. Body and parameter validation add `errors: [{"field": "...", "message": "..."}]`. |
 | 400 | `urn:kina:problem:unknown-distributor` | A distributor name other than LCSC, TME, MOUSER. |
 | 401 | `about:blank` | Missing or invalid token (see Authentication). |
 | 404 | `urn:kina:problem:not-found` | Unknown part, or a part listed without stock of which the distributor gives only the identity. Adds `distributor`, `part_number`, `reason` (`not_found` or `out_of_stock`) and, for `out_of_stock`, `identity`. |
@@ -510,7 +529,7 @@ Example:
 curl -s -X POST https://kina.example.com/mcp \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_parts","arguments":{"query":"10uF X7R 0805","max_results":5}}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_parts","arguments":{"query":"10uF X7R 0805","max_results":5,"project":"psu-48v"}}}'
 ```
 
 List the tools with `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`. The authoritative schemas are generated from the Java method parameters (parameter names are the argument names). They look like this:
@@ -529,7 +548,8 @@ Search electronic components across distributors and return ranked, in-stock off
     "bypass_cache": {"type": "boolean", "description": "Default false. true queries the distributors live for fresh stock and prices. Mouser has a small daily quota, so use it only when fresh data matters. No effect on LCSC."},
     "quantity": {"type": "integer", "description": "Pieces to order (default 1). Ranks by whether stock and minimum order fit, and adds ordered_quantity, unit_price_at_quantity and total_price to each part."},
     "detail": {"type": "string", "description": "\"compact\" (default) or \"full\" (adds score, category, package, photo_url, the raw distributor attributes and extra fields)."},
-    "allow_below_spec": {"type": "boolean", "description": "Default false. true also returns parts whose known rating is below the request, flagged below_spec: true and listed after every compliant part, closest first. Use it only when no compliant part exists."}
+    "allow_below_spec": {"type": "boolean", "description": "Default false. true also returns parts whose known rating is below the request, flagged below_spec: true and listed after every compliant part, closest first. Use it only when no compliant part exists."},
+    "project": {"type": "string", "description": "Name of the project the parts are for, e.g. the KiCad project or repository name (1-100 characters). Pass it on every call; it is recorded in KINA's audit log with your user and does not change the results. A server can require it."}
   },
   "required": ["query"]
 }
@@ -539,7 +559,7 @@ Returns a `SearchResponse`. If a distributor is rate limited the call can take u
 
 ### `search_parts_batch`
 
-Run 1 to 20 searches at once, for example every line of a BOM (give each line its `quantity`). Same semantics and result shape as `search_parts`. `distributors`, `bypass_cache`, `detail` and `allow_below_spec` apply to every query; each query has its own `max_results` and `quantity`.
+Run 1 to 20 searches at once, for example every line of a BOM (give each line its `quantity`). Same semantics and result shape as `search_parts`. `distributors`, `bypass_cache`, `detail`, `allow_below_spec` and `project` apply to every query; each query has its own `max_results` and `quantity`.
 
 ```json
 {
@@ -560,13 +580,14 @@ Run 1 to 20 searches at once, for example every line of a BOM (give each line it
     "distributors": {"type": "array", "items": {"type": "string"}},
     "bypass_cache": {"type": "boolean"},
     "detail": {"type": "string"},
-    "allow_below_spec": {"type": "boolean"}
+    "allow_below_spec": {"type": "boolean"},
+    "project": {"type": "string"}
   },
   "required": ["queries"]
 }
 ```
 
-Returns `{"results": [SearchResponse, ...]}` in request order. An empty or missing `queries` is an error. The whole batch shares one 2-minute deadline for rate-limit waits.
+Returns `{"project": "...", "results": [SearchResponse, ...]}` in request order (`project` omitted when none). An empty or missing `queries` is an error. The whole batch shares one 2-minute deadline for rate-limit waits.
 
 ### `get_part`
 
@@ -580,7 +601,8 @@ Current details of one part by distributor part number (the `part_number` of a s
     "part_number": {"type": "string", "description": "Distributor part number, or the manufacturer part number."},
     "bypass_cache": {"type": "boolean"},
     "quantity": {"type": "integer"},
-    "detail": {"type": "string"}
+    "detail": {"type": "string"},
+    "project": {"type": "string"}
   },
   "required": ["distributor", "part_number"]
 }
@@ -589,7 +611,7 @@ Current details of one part by distributor part number (the `part_number` of a s
 Returns:
 
 ```json
-{"found": true, "distributor": "LCSC", "part_number": "C15850", "cache": "not_applicable", "error": null, "reason": null, "part": {"...": "PartResponse"}}
+{"project": "psu-48v", "found": true, "distributor": "LCSC", "part_number": "C15850", "cache": "not_applicable", "error": null, "reason": null, "part": {"...": "PartResponse"}}
 ```
 
 A part the distributor lists without ships-now stock is returned (you asked for it explicitly): `found: true`, `reason: "out_of_stock"`, `identity`, and `part` with `stock` 0, the prices as listed and `availability.status` `out_of_stock`. KINA keeps its component data in the cache but never serves it to a search that does not name it.
@@ -753,9 +775,9 @@ These need a signed-in user (`prod`: OIDC session, `dev`: automatic). The POST f
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /` | The Search tab (also `/search`): a form that runs a part search (`q`, `distributors`, `max_results`, `quantity`, `detail`, `bypass_cache`, `allow_below_spec`, as in `GET /api/v1/parts/search`) and shows the results as a page. |
+| `GET /` | The Search tab (also `/search`): a form that runs a part search (`q`, `distributors`, `max_results`, `quantity`, `detail`, `bypass_cache`, `allow_below_spec`, `project`, as in `GET /api/v1/parts/search`) and shows the results as a page. |
 | `GET /connect` | The MCP tab: how to connect Claude, and your tokens. When `kina.tokens.ui-enabled` is `false` it shows only the explanation. |
-| `GET /status` | The Status tab: version, distributors, ranking, cache (also by component type), counters and users. |
+| `GET /status` | The Status tab: version, distributors, ranking, cache (also by component type), counters, users, and the audit log: the projects register and the newest 50 requests. |
 | `POST /tokens` | Create a static token (`name`, up to 100 characters). The plaintext is shown once. Returns `404` when `kina.tokens.ui-enabled` (`KINA_TOKENS_UI_ENABLED`) is `false`; existing tokens keep working until they expire or are revoked. |
 | `POST /tokens/{id}/revoke` | Revoke one of your tokens. For an OAuth token this also revokes its refresh tokens. |
 | `GET`/`POST /oauth/authorize` | Consent page and decision. |

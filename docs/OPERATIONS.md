@@ -28,6 +28,7 @@ OIDC_CLIENT_SECRET=<secret>
 OIDC_REQUIRED_GROUPS=ElectronicsEngineer
 OIDC_ALLOWED_EMAIL_DOMAINS=alacrity.ro
 KINA_TOKEN_ENCRYPTION_KEY=<output of: openssl rand -base64 32>
+KINA_AUDIT_REQUIRE_PROJECT=true
 MOUSER_API_KEY=<key>
 TME_TOKEN=<token>
 TME_APPLICATION_SECRET=<secret>
@@ -185,7 +186,7 @@ Every URL in the answers must start with `https://kina.example.com`. If they sho
 
 | Data | Where | Backup |
 |---|---|---|
-| Users, tokens, OAuth clients, refresh tokens, TME/Mouser cache | PostgreSQL, volume `pgdata` | Back up with `pg_dump`. |
+| Users, tokens, OAuth clients, refresh tokens, TME/Mouser cache, audit log (`query_audit`, `user_projects`) | PostgreSQL, volume `pgdata` | Back up with `pg_dump`. |
 | JLCPCB parts database | SQLite file in volume `kina-data` (`/data/jlcpcb`) | Not needed. KINA downloads it again. |
 | LCSC typed table (optional) | Sidecar `parts-fts5.index.db` next to it, about 402 MB | Not needed. KINA builds it again in about a minute. |
 | Field index of the TME and Mouser cache | PostgreSQL table `part_index`, and the phrase journal `distributor_phrases` | Part of the `pg_dump`. Rebuilt from `cached_parts` by the re-index if lost. |
@@ -202,7 +203,7 @@ docker compose exec -T postgres pg_restore -U kina -d kina --clean --if-exists <
 docker compose start kina
 ```
 
-What you lose without a backup: users, every token (the 30-day web tokens and the OAuth ones, so Claude connectors must reconnect), registered OAuth clients, and the cache (which refills by itself). The cache is the only part you can ignore.
+What you lose without a backup: the audit log, users, every token (the 30-day web tokens and the OAuth ones, so Claude connectors must reconnect), registered OAuth clients, and the cache (which refills by itself). The cache is the only part you can ignore.
 
 If the JLCPCB file is missing, KINA downloads it at the next startup or hourly check. If you restore a `kina-data` volume (or pre-seed the file) and the database has no matching `jlcpcb_database` row, for example after restoring `kina-data` without `pgdata`, KINA adopts the file: it validates it, records a row and uses the file's modification time as the download time. That check took about 19 s in the background on the measured host. An invalid file is downloaded again. A restored file older than 5 days is refreshed in the background while the old one keeps serving.
 
@@ -412,7 +413,7 @@ Registered clients live in `oauth_clients`. A daily job (first run 15 minutes af
 - The search counters (`kina_search_queries_total`, `kina_distributor_calls_total`, `kina_parts_fetched_total`, `kina_parts_returned_total`, `kina_cache_search_lookups_total`) carry a `type` tag: the component type of the query (`resistor`, `capacitor`, `mosfet`, `connector`... or `unknown`; the list is in DESIGN.md 3.7). Counts from before 0.5 are under `type="unknown"`, so `sum without (type) (...)` continues across the upgrade.
 - Metrics backfill: every day at 06:00 (`KINA_METRICS_BACKFILL_CRON`, time zone of the JVM, UTC in the image unless `TZ` is set), and once at the first start of a new version against a database, KINA moves counts from `type="unknown"` to the types the database proves. It types every cached search (by its query) and cached part (by its family) again, then raises each typed counter to the number of matching rows when it is below that, taking the difference from the `unknown` series of the same counter (shared in proportion when that series holds less than the types lack together). It never changes a total and never lowers a typed counter, and a second run moves nothing. The result is a lower bound and best effort: purged rows, repeated searches, LCSC searches and queries the parser does not know stay under `unknown`, and `kina_parts_returned_total` is not touched. Each run logs one line, for example `Metrics backfill: retyped 12 cached_searches and 840 cached_parts rows; moved from type=unknown: kina.search.queries 40, kina.distributor.calls 70, kina.cache.search.lookups 70, kina.parts.fetched 1500; 412 ms` (rows whose type changed, then the amount moved per counter, then the duration). A failure logs one WARN and is retried the next day. `kina_metrics_backfill_runs_total{outcome}`, `kina_metrics_backfill_moved_total{name}` and `kina_metrics_backfill_last_run_seconds` (Unix time of the last successful run) show it in Prometheus. The `unknown` series drops once per run that moves something, which Prometheus reads as a counter reset of that series. `KINA_METRICS_BACKFILL_ENABLED=false` turns it off.
 - `kina_cache_parts` and `kina_cache_searches` carry `distributor` and `type` (the type of each row). Use `sum by (distributor) (kina_cache_parts)` where a panel showed one value per distributor.
-- What is exported (all names start with `kina_`, full list in [DESIGN.md 3.7](DESIGN.md#37-observability)): searches and queries (`kina_searches_total`, `kina_search_queries_total{type}`, `kina_search_duration_seconds`), distributor outcomes per distributor (`kina_distributor_calls_total{outcome,type}`, `kina_distributor_rate_limited_responses_total`, `kina_distributor_rate_limit_waits_total`, `kina_parts_fetched_total{type}`, `kina_parts_returned_total{type}`), the cache (`kina_cache_parts{type}`, `kina_cache_parts_fresh`, `kina_cache_parts_stale` (rows kept for their metadata only), `kina_cache_parts_stale_stock` (in stock, stock and prices older than the TTL), `kina_cache_searches{type}`, `kina_cache_parts_added_total`, `kina_cache_parts_refreshed_total`, `kina_cache_stock_refreshes_total{outcome}` (`ok`, `failed`, `out_of_stock`), `kina_cache_search_lookups_total{status,type}`), ranking (`kina_cross_encoder_executions_total`, `kina_cross_encoder_duration_seconds`, `kina_ranking_fallback_total{reason}`), MCP and API (`kina_tool_calls_total{tool}`, `kina_tool_errors_total{tool}`, `kina_api_requests_total{endpoint}`), users and logins (`kina_users_known`, `kina_users_revoked`, `kina_tokens_active`, `kina_logins_total`, `kina_login_denied_total{reason}`, `kina_oauth_tokens_issued_total{grant}`, `kina_membership_rechecks_total{outcome}`) the JLCPCB database (`kina_jlcpcb_database_parts`, `kina_jlcpcb_database_age_seconds`, `kina_jlcpcb_downloads_total`) and the metrics backfill (`kina_metrics_backfill_runs_total{outcome}`, `kina_metrics_backfill_moved_total{name}`, `kina_metrics_backfill_last_run_seconds`). The JVM, Tomcat and HikariCP metrics of Spring Boot are there too.
+- What is exported (all names start with `kina_`, full list in [DESIGN.md 3.7](DESIGN.md#37-observability)): searches and queries (`kina_searches_total`, `kina_search_queries_total{type}`, `kina_search_duration_seconds`), distributor outcomes per distributor (`kina_distributor_calls_total{outcome,type}`, `kina_distributor_rate_limited_responses_total`, `kina_distributor_rate_limit_waits_total`, `kina_parts_fetched_total{type}`, `kina_parts_returned_total{type}`), the cache (`kina_cache_parts{type}`, `kina_cache_parts_fresh`, `kina_cache_parts_stale` (rows kept for their metadata only), `kina_cache_parts_stale_stock` (in stock, stock and prices older than the TTL), `kina_cache_searches{type}`, `kina_cache_parts_added_total`, `kina_cache_parts_refreshed_total`, `kina_cache_stock_refreshes_total{outcome}` (`ok`, `failed`, `out_of_stock`), `kina_cache_search_lookups_total{status,type}`), ranking (`kina_cross_encoder_executions_total`, `kina_cross_encoder_duration_seconds`, `kina_ranking_fallback_total{reason}`), MCP and API (`kina_tool_calls_total{tool}`, `kina_tool_errors_total{tool}`, `kina_api_requests_total{endpoint}`), users and logins (`kina_users_known`, `kina_users_revoked`, `kina_tokens_active`, `kina_logins_total`, `kina_login_denied_total{reason}`, `kina_oauth_tokens_issued_total{grant}`, `kina_membership_rechecks_total{outcome}`) the JLCPCB database (`kina_jlcpcb_database_parts`, `kina_jlcpcb_database_age_seconds`, `kina_jlcpcb_downloads_total`) and the metrics backfill (`kina_metrics_backfill_runs_total{outcome}`, `kina_metrics_backfill_moved_total{name}`, `kina_metrics_backfill_last_run_seconds`). The audit and project series are listed under [Audit log](#audit-log). The JVM, Tomcat and HikariCP metrics of Spring Boot are there too.
 - The counters are saved to PostgreSQL (`metrics_counters`) every 30 seconds and on shutdown, and restored at startup, so they keep growing across restarts and upgrades; `rate()` and `increase()` see no reset. An unclean stop loses at most the last 30 seconds. The gauges are recomputed every 30 seconds. To start the counters from zero, stop `kina` and run `docker compose exec postgres psql -U kina -d kina -c 'TRUNCATE metrics_counters'`.
 - Grafana: add the Prometheus data source and build panels from queries such as `sum by (distributor) (rate(kina_distributor_calls_total{outcome!="ok"}[1h]))` (failures per distributor), `increase(kina_distributor_rate_limited_responses_total[1d])` (rate limits a day, compare with the Mouser quota), `kina_cache_parts_stale / sum by (distributor) (kina_cache_parts)` (share of the cache kept for metadata only), `sum by (distributor) (rate(kina_cache_stock_refreshes_total{outcome="failed"}[1h]))` (stock refreshes that fail: parts may come back `stale`), `rate(kina_search_duration_seconds_sum[5m]) / rate(kina_search_duration_seconds_count[5m])` (mean search time), `sum by (tool) (increase(kina_tool_calls_total[1d]))`, `sum by (type) (increase(kina_search_queries_total[1d]))` (queries a day per component type: `resistor`, `capacitor`, `connector`... or `unknown` when the parser recognised no type) and `kina_jlcpcb_database_age_seconds / 86400` (alert above 7 days).
 - API quota gauges (computed on every scrape): `kina_distributor_quota_used{distributor,window}` (requests KINA sent in the sliding `window`, `minute` or `day`), `kina_distributor_quota_limit{distributor,window}` (the configured limit, a separate series so a ratio works) and `kina_distributor_quota_throttled_until_seconds{distributor}` (Unix time when the rate limit the distributor last answered with ends, 0 when none). The share of the daily Mouser quota used: `kina_distributor_quota_used{distributor="MOUSER",window="day"} / kina_distributor_quota_limit{distributor="MOUSER",window="day"}`; alert above 0.8. The counts are in memory and restart at 0 with KINA, so after a restart they under-count what the distributor sees.
@@ -425,6 +426,90 @@ Registered clients live in `oauth_clients`. A daily job (first run 15 minutes af
 - Mouser quota: 1 000 calls a day and 30 a minute. KINA does not enforce it, but counts its own requests: the Status tab shows `used/limit` per minute and per day for Mouser and TME, `list_distributors` returns it as `quota`, and `kina_distributor_quota_*` export it. The limits are `MOUSER_QUOTA_PER_MINUTE`, `MOUSER_QUOTA_PER_DAY`, `TME_QUOTA_PER_MINUTE` and `TME_QUOTA_PER_DAY`. Setting them is the operator's job: TME publishes no limit, so the defaults (30 and 2 000) are an assumption, and a Mouser contract may allow more. Avoid `bypass_cache` for bulk work.
 - Rate limits: KINA waits and retries when a distributor rate limits a call. One WARN line is logged per episode, for example `Mouser rate limited (/search/keyword returned HTTP 429, Retry-After 30 s); cooling down for 30 s`. Retries inside the episode log at DEBUG. A WARN now and then is normal. Frequent WARNs, or `error: "rate_limited"` in results, mean the quota is too small for the load.
 - `rate_limit_waited_ms` in each distributor entry shows how long a request waited. Values near 120000 with `error: "rate_limited"` mean the limit outlasted the deadline.
+
+## Audit log
+
+KINA records every search and part lookup made through MCP, the REST API and the web Search tab (design:
+[DESIGN.md 3.9](DESIGN.md#39-audit-log)).
+
+**What is stored.**
+
+- `query_audit`: one row per request (a batch: one row per query, with a shared `batch_id`). It holds the time, user
+  id, token id, OAuth client id, channel, operation, project, query or part number, request options, outcome (`ok`,
+  `error`, `rejected`), duration, and per distributor the number of parts returned, the cache status, the live calls
+  and the error.
+- `user_projects`: one row per user and project, with the first and last request and the number of requests.
+
+No parts, prices, e-mail addresses, tokens or keys are stored. Names and e-mail addresses come from `users` when you
+read. Queries and project names are free text typed by users, so treat the tables as personal data.
+
+**Who sees it.** Every signed-in user sees the "Projects" and "Recent requests" cards on the Status tab. There is no
+auditor role.
+
+**Settings.**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KINA_AUDIT_ENABLED` | `true` | `false`: nothing is written. |
+| `KINA_AUDIT_REQUIRE_PROJECT` | `false` | `true`: a request without a project name is refused. |
+| `KINA_AUDIT_RETENTION` | `forever` | How long `query_audit` rows are kept, for example `365d`. Purged every 6 hours. `user_projects` is never purged. A malformed value stops the startup. |
+
+**Production** runs with `KINA_AUDIT_REQUIRE_PROJECT=true`. Put it in `.env` and run `docker compose up -d`. Claude
+then passes the project name on every call, or gets an error that tells it to. Scripts that call the REST API must add
+`?project=`.
+
+A write that fails does not fail the request. It logs one WARN with the exception class. Alert on
+`increase(kina_audit_write_failures_total[1h]) > 0`.
+
+**Prometheus.** These series are on the management port. They carry user display names (or provider subjects) and
+project names, so keep that port private. `project` is in lower case. The gauges are recomputed every 30 seconds from
+the tables, so they need no restore after a restart. Their number grows with users and projects.
+
+| Series | Meaning |
+|---|---|
+| `kina_project_requests{user_id,user,project}` | Requests of a user for a project. |
+| `kina_project_last_seen_seconds{user_id,user,project}` | Unix time of the last one. |
+| `kina_project_users{project}` | Users on a project. |
+| `kina_projects` | Number of projects. |
+| `kina_audit_requests_without_project` | Audit rows without a project. |
+| `kina_audit_records_total{channel}` | Rows written. |
+| `kina_audit_write_failures_total` | Failed writes. |
+
+**SQL.** Open a shell with `docker compose exec postgres psql -U kina -d kina`, or pass one query with `-c`.
+
+The user and project register:
+
+```sql
+SELECT u.display_name, u.email, p.project, p.first_seen_at, p.last_seen_at, p.requests
+  FROM user_projects p LEFT JOIN users u ON u.id = p.user_id
+ ORDER BY p.last_seen_at DESC;
+```
+
+One project's requests in a period (`project_key` is the name in lower case):
+
+```sql
+SELECT a.occurred_at, u.display_name, a.channel, a.operation, a.query, a.distributor, a.outcome
+  FROM query_audit a LEFT JOIN users u ON u.id = a.user_id
+ WHERE a.project_key = 'psu-48v rev b'
+   AND a.occurred_at >= '2026-12-01' AND a.occurred_at < '2027-01-01'
+ ORDER BY a.occurred_at;
+```
+
+One user's requests in a period:
+
+```sql
+SELECT a.occurred_at, a.project, a.channel, a.operation, a.query, a.distributor, a.outcome
+  FROM query_audit a JOIN users u ON u.id = a.user_id
+ WHERE u.email = 'someone@example.com'
+   AND a.occurred_at >= '2026-12-01' AND a.occurred_at < '2027-01-01'
+ ORDER BY a.occurred_at;
+```
+
+CSV export. `\copy` must be on one line. The file is written on the host:
+
+```bash
+docker compose exec -T postgres psql -U kina -d kina -c "\copy (SELECT a.occurred_at, u.display_name, u.email, a.channel, a.operation, a.project, a.query, a.distributor, a.outcome, a.duration_ms, a.results FROM query_audit a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.occurred_at) TO STDOUT WITH (FORMAT csv, HEADER)" > kina-audit-$(date +%F).csv
+```
 
 ## Field-based search
 
